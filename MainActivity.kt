@@ -99,6 +99,9 @@ class MainActivity : Activity() {
         col.addView(tamil)
 
         button(col, "Start Ultron", true) { start() }
+        button(col, "Talk now (test, no wake word)", false) {
+            startService(Intent(this, UltronService::class.java).setAction(UltronService.ACTION_LISTEN))
+        }
         button(col, "Stop Ultron", false) {
             stopService(Intent(this, UltronService::class.java))
             status.text = "Stopped."
@@ -110,9 +113,21 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
+    private val tick = object : Runnable {
+        override fun run() {
+            status.text = prefs.getString("status", "Not started")
+            status.postDelayed(this, 700)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        status.text = prefs.getString("status", "Not started")
+        tick.run()
+    }
+
+    override fun onPause() {
+        status.removeCallbacks(tick)
+        super.onPause()
     }
 
     private fun save() {

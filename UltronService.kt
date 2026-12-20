@@ -61,6 +61,10 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_LISTEN) {
+            if (running) main.post { forceListen() }
+            return START_STICKY
+        }
         val n = notif("Starting...")
         if (Build.VERSION.SDK_INT >= 30) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         else startForeground(ID, n)
@@ -100,7 +104,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     /* ---------- wake word (offline, Vosk) ---------- */
     private var voskModel: Model? = null
     private var speechService: SpeechService? = null
-    private val wakeRe = Regex("\\b(ultron|altron|oltron|ultran|ultra on|alteron|all tron|alt ron|ultrons)\\b")
+    private val wakeRe = Regex("ultron|altron|oltron|ultran|ultrun|alteron|ultraon|alltron|alttron|altran|ultrin|ultern|alterron|oltran|hultron")
 
     private fun stopWake() {
         val s = speechService
@@ -140,14 +144,27 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
 
     private fun heard(h: String?) {
         if (h == null || speechService == null) return
-        if (wakeRe.containsMatchIn(h.lowercase())) main.post { onWake() }
+        val t = try {
+            val o = JSONObject(h)
+            o.optString("text", o.optString("partial", ""))
+        } catch (e: Exception) { h }
+        if (t.isBlank()) return
+        prefs.edit().putString("status", "Heard: $t").apply()
+        val compact = t.lowercase().replace(" ", "")
+        if (wakeRe.containsMatchIn(compact)) main.post { onWake() }
+    }
+
+    private fun forceListen() {
+        stopWake()
+        update("Listening...")
+        main.postDelayed({ listen() }, 600)
     }
 
     private fun onWake() {
         if (!running || speechService == null) return
         stopWake()
         update("Listening...")
-        main.postDelayed({ listen() }, 350)
+        main.postDelayed({ listen() }, 600)
     }
 
     /* ---------- speech in ---------- */
@@ -168,10 +185,18 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
             override fun onEndOfSpeech() {}
             override fun onPartialResults(b: Bundle?) {}
             override fun onEvent(t: Int, b: Bundle?) {}
-            override fun onError(code: Int) { main.post { startWake() } }
+            override fun onError(code: Int) {
+                main.post {
+                    update("Did not catch that (speech error $code). Back to waiting...")
+                    main.postDelayed({ startWake() }, 1800)
+                }
+            }
             override fun onResults(b: Bundle?) {
                 val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (t.isNullOrBlank()) main.post { startWake() } else main.post { ask(t) }
+                if (t.isNullOrBlank()) main.post {
+                    update("Heard nothing. Back to waiting...")
+                    main.postDelayed({ startWake() }, 1500)
+                } else main.post { ask(t) }
             }
         })
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -275,5 +300,6 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     companion object {
         const val CHANNEL = "ultron"
         const val ID = 1
+        const val ACTION_LISTEN = "com.sakthi.ultron.LISTEN"
     }
 }
