@@ -13,11 +13,14 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -25,9 +28,6 @@ import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
@@ -38,10 +38,13 @@ import org.vosk.Recognizer
 import org.vosk.android.RecognitionListener as VoskListener
 import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -50,14 +53,17 @@ import java.util.concurrent.Executors
 
 class UltronService : Service(), TextToSpeech.OnInitListener {
 
+    private class Hit(val name: String, val number: String, val score: Int)
+
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val audioIo = Executors.newSingleThreadExecutor()
     private lateinit var prefs: SharedPreferences
-    private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var running = false
-    private var followUp = false
+    @Volatile private var capturing = false
+    @Volatile private var gen = 0
     private var listenAfter = false
     private var pending: (() -> Unit)? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -126,7 +132,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         getSystemService(NotificationManager::class.java).notify(ID, notif(text))
     }
 
-    private fun tamil() = prefs.getBoolean("ta", false)
+    private fun lang() = prefs.getString("lang", "en") ?: "en"
 
     /* ---------- helpers ---------- */
     private fun lev(a: String, b: String): Int {
@@ -217,66 +223,167 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
 
     private fun onWake() {
         if (!running || speechService == null) return
-        followUp = false
-        stopWake()
-        update("Listening...")
-        main.postDelayed({ listen() }, 600)
+        startCapture(false)
     }
 
     private fun forceListen() {
-        followUp = false
+        gen++
+        capturing = false
+        listenAfter = false
         pending = null
-        stopWake()
-        update("Listening...")
-        main.postDelayed({ listen() }, 600)
+        try { tts?.stop() } catch (e: Exception) {}
+        startCapture(false)
     }
 
-    /* ---------- speech in ---------- */
-    private fun listen() {
+    /* ---------- own microphone capture + cloud speech-to-text ---------- */
+    private fun beep() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 60)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+            main.postDelayed({ try { tg.release() } catch (e: Exception) {} }, 500)
+        } catch (e: Exception) {}
+    }
+
+    private fun startCapture(isFollow: Boolean) {
         if (!running) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            update("Speech recognition is not available on this phone.")
-            return
-        }
-        recognizer?.destroy()
-        val r = SpeechRecognizer.createSpeechRecognizer(this)
-        recognizer = r
-        r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(p: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(v: Float) {}
-            override fun onBufferReceived(b: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(b: Bundle?) {}
-            override fun onEvent(t: Int, b: Bundle?) {}
-            override fun onError(code: Int) { main.post { noSpeech(code) } }
-            override fun onResults(b: Bundle?) {
-                val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (t.isNullOrBlank()) main.post { noSpeech(0) } else main.post { handleUtterance(t) }
+        stopWake()
+        val my = ++gen
+        update("Listening...")
+        main.postDelayed({
+            if (!running || my != gen) return@postDelayed
+            if (!isFollow) beep()
+            capturing = true
+            audioIo.execute {
+                try { Thread.sleep(if (isFollow) 150 else 300) } catch (e: Exception) {}
+                val pcm = try { capture(if (isFollow) 6000L else 8000L, my) } catch (e: Exception) { null }
+                capturing = false
+                main.post { onCaptured(pcm, isFollow, my) }
             }
-        })
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (tamil()) "ta-IN" else "en-IN")
-        update(if (followUp) "Listening (follow-up)..." else "Listening...")
-        r.startListening(i)
+        }, 450)
     }
 
-    private fun noSpeech(code: Int) {
-        if (followUp) {
-            followUp = false
-            pending = null
-            startWake()
+    private fun capture(idleLimitMs: Long, my: Int): ByteArray? {
+        val rate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, rate / 5 * 2) * 2)
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return null }
+        val out = ByteArrayOutputStream()
+        val buf = ShortArray(rate / 50)
+        try {
+            rec.startRecording()
+            val start = System.currentTimeMillis()
+            var noise = 0.0
+            var noiseN = 0
+            var speechStart = -1L
+            var lastVoice = -1L
+            while (running && capturing && my == gen) {
+                val n = rec.read(buf, 0, buf.size)
+                if (n < 0) break
+                if (n == 0) continue
+                val bb = ByteArray(n * 2)
+                var sum = 0.0
+                for (i in 0 until n) {
+                    val s = buf[i].toInt()
+                    bb[2 * i] = (s and 0xff).toByte()
+                    bb[2 * i + 1] = ((s shr 8) and 0xff).toByte()
+                    sum += (s * s).toDouble()
+                }
+                out.write(bb)
+                val rms = Math.sqrt(sum / n)
+                val now = System.currentTimeMillis()
+                val elapsed = now - start
+                if (elapsed < 300) { noise += rms; noiseN++; continue }
+                val floor = if (noiseN > 0) noise / noiseN else 150.0
+                val thr = maxOf(350.0, floor * 3.0 + 150.0)
+                if (rms > thr) {
+                    if (speechStart < 0) speechStart = now
+                    lastVoice = now
+                }
+                if (speechStart >= 0 && now - lastVoice > 1100) break
+                if (speechStart < 0 && elapsed > idleLimitMs) return null
+                if (elapsed > 15000) break
+            }
+            if (my != gen || speechStart < 0 || lastVoice - speechStart < 180) return null
+            return out.toByteArray()
+        } finally {
+            try { rec.stop() } catch (e: Exception) {}
+            rec.release()
+        }
+    }
+
+    private fun wav(pcm: ByteArray): ByteArray {
+        val rate = 16000
+        val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray()); h.putInt(36 + pcm.size); h.put("WAVE".toByteArray())
+        h.put("fmt ".toByteArray()); h.putInt(16); h.putShort(1); h.putShort(1)
+        h.putInt(rate); h.putInt(rate * 2); h.putShort(2); h.putShort(16)
+        h.put("data".toByteArray()); h.putInt(pcm.size)
+        return h.array() + pcm
+    }
+
+    private fun proxyBase(): String = prefs.getString("proxy", "")!!.trim().trimEnd('/')
+
+    private fun transcribe(audio: ByteArray): String {
+        val pass = prefs.getString("pass", "")!!.trim()
+        if (proxyBase().isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in Settings")
+        val l = lang()
+        val q = if (l == "auto") "" else "?lang=" + (if (l == "ta") "ta" else "en")
+        val c = URL(proxyBase() + "/stt" + q).openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 15000
+        c.readTimeout = 40000
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "audio/wav")
+        c.setRequestProperty("X-Ultron-Pass", pass)
+        c.outputStream.use { it.write(audio) }
+        val code = c.responseCode
+        val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code !in 200..299) {
+            val msg = try { JSONObject(txt).getJSONObject("error").getString("message") } catch (e: Exception) { "HTTP $code" }
+            throw Exception(msg)
+        }
+        return JSONObject(txt).optString("text", "").trim()
+    }
+
+    private fun onCaptured(pcm: ByteArray?, isFollow: Boolean, my: Int) {
+        if (!running || my != gen) return
+        if (pcm == null) {
+            if (isFollow) {
+                pending = null
+                startWake()
+            } else {
+                update("Did not hear anything.")
+                main.postDelayed({ startWake() }, 1500)
+            }
             return
         }
-        update("Did not catch that (speech error $code).")
-        main.postDelayed({ startWake() }, 1800)
+        update("Thinking...")
+        val data = wav(pcm)
+        io.execute {
+            try {
+                val text = transcribe(data)
+                main.post {
+                    if (my != gen) return@post
+                    if (text.length < 2) {
+                        if (isFollow) { pending = null; startWake() } else { update("Did not catch that."); main.postDelayed({ startWake() }, 1500) }
+                    } else handleUtterance(text)
+                }
+            } catch (e: Exception) {
+                val m = e.message ?: "unknown error"
+                main.post {
+                    update("Speech-to-text error: $m")
+                    prefs.edit().putString("last_a", "Speech-to-text error: $m").apply()
+                    main.postDelayed({ startWake() }, 4000)
+                }
+            }
+        }
     }
 
     /* ---------- understanding ---------- */
     private fun handleUtterance(q: String) {
         prefs.edit().putString("last_q", q).putString("last_a", "...").apply()
-        val l = q.lowercase().trim().trimEnd('.', '?', '!', ' ')
+        val l = q.lowercase().trim().trimEnd('.', '?', '!', ' ', ',')
 
         val p = pending
         if (p != null) {
@@ -318,7 +425,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun hint(): String =
-        if (Settings.canDrawOverlays(this)) "" else " If nothing opens, allow display over other apps in the Ultron app."
+        if (Settings.canDrawOverlays(this)) "" else " If nothing opens, allow display over other apps in Ultron settings."
 
     private fun torch(on: Boolean) {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -380,6 +487,34 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         return Pair(bestLabel, li)
     }
 
+    private fun findContact(target: String): Hit? {
+        val want = target.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
+        var best: Hit? = null
+        contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            null, null, null
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val name = c.getString(0) ?: continue
+                val num = c.getString(1) ?: continue
+                val n = name.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
+                if (n.isEmpty()) continue
+                val score = when {
+                    n == want -> 0
+                    n.contains(want) || (want.contains(n) && n.length >= 3) -> 1
+                    else -> 2 + lev(n, want)
+                }
+                if (best == null || score < best!!.score) best = Hit(name, num, score)
+            }
+        }
+        val b = best
+        return if (b != null && b.score <= 4) b else null
+    }
+
+    private fun needContacts(): Boolean =
+        checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED
+
     private fun startCall(num: String): Boolean {
         val ok = checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         val i = Intent(if (ok) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(num)))
@@ -387,47 +522,48 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun callCommand(target: String): String {
-        var number: String? = null
-        var label = target
+        val number: String
+        val label: String
         if (Regex("^[0-9 +\\-]+$").matches(target) && target.count { it.isDigit() } >= 7) {
-            val digits = target.filter { it.isDigit() || it == '+' }
-            number = digits
-            label = digits
+            number = target.filter { it.isDigit() || it == '+' }
+            label = number
         } else {
-            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
-                return "I need contacts permission. Open the Ultron app and allow contacts."
-            val want = target.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
-            var best = Int.MAX_VALUE
-            contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
-                null, null, null
-            )?.use { c ->
-                while (c.moveToNext()) {
-                    val name = c.getString(0) ?: continue
-                    val n = name.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
-                    if (n.isEmpty()) continue
-                    val score = when {
-                        n == want -> 0
-                        n.contains(want) || (want.contains(n) && n.length >= 3) -> 1
-                        else -> 2 + lev(n, want)
-                    }
-                    if (score < best) { best = score; number = c.getString(1); label = name }
-                }
-            }
-            if (number == null || best > 4) return "I could not find $target in your contacts."
+            if (needContacts()) return "I need contacts permission. Open Ultron settings and allow contacts."
+            val hit = findContact(target) ?: return "I could not find $target in your contacts."
+            number = hit.number
+            label = hit.name
         }
-        val num = number ?: return "I could not find a number."
-        val lab = label
-        pending = { reply(if (startCall(num)) "Calling $lab." else "I could not place the call.", false) }
-        return "Call $lab? Say yes to confirm."
+        pending = { reply(if (startCall(number)) "Calling $label." else "I could not place the call.", false) }
+        return "Call $label? Say yes to confirm."
     }
+
+    private fun messageCommand(target: String, body: String, wa: Boolean): String {
+        if (needContacts()) return "I need contacts permission. Open Ultron settings and allow contacts."
+        val hit = findContact(target) ?: return "I could not find $target in your contacts."
+        val digits = hit.number.filter { it.isDigit() }
+        val intl = if (digits.length == 10) "91$digits" else digits.trimStart('0')
+        val name = hit.name
+        pending = {
+            val ok = if (wa) {
+                val t = URLEncoder.encode(body, "UTF-8").replace("+", "%20")
+                launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$intl?text=$t")))
+            } else {
+                launch(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + hit.number)).putExtra("sms_body", body))
+            }
+            reply(if (ok) "Message to $name is ready. Tap send." + hint() else "I could not open the message.", false)
+        }
+        return "Message $name: $body. Say yes to confirm."
+    }
+
+    private fun notes(): JSONArray = try { JSONArray(prefs.getString("notes", "[]")) } catch (e: Exception) { JSONArray() }
 
     private fun command(l: String): String? {
         if (l.contains("battery") && Regex("how much|level|percent|left|status|charge").containsMatchIn(l)) {
             val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
             return "Battery is at " + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent."
         }
+        if (Regex("what can you do|your commands|help me with").containsMatchIn(l))
+            return "I can open apps, call and message your contacts, set alarms, timers and reminders, control the flashlight, volume and music, search YouTube or Google, navigate, take notes, and answer questions."
         if (Regex("flash ?light|torch").containsMatchIn(l)) {
             val on = !Regex("\\boff\\b").containsMatchIn(l)
             return try { torch(on); if (on) "Flashlight on." else "Flashlight off." }
@@ -447,6 +583,17 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         if (Regex("next (song|track)|skip (this )?(song|track)").containsMatchIn(l)) { mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT); return "Next." }
         if (Regex("previous (song|track)|last song").containsMatchIn(l)) { mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); return "Previous." }
 
+        val rem = Regex("^remind me (?:to )?(.+?) in (\\d+) ?(second|sec|minute|min|hour)s?$").find(l)
+        if (rem != null) {
+            val n = rem.groupValues[2].toInt()
+            val unit = rem.groupValues[3]
+            val secs = n * (if (unit.startsWith("h")) 3600 else if (unit.startsWith("m")) 60 else 1)
+            val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                .putExtra(AlarmClock.EXTRA_MESSAGE, rem.groupValues[1])
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            return if (launch(i)) "Okay, I will remind you to " + rem.groupValues[1] + " in $n $unit." + hint() else "I could not set the reminder."
+        }
         val al = Regex("(?:alarm|wake me up) (?:for |at )?(\\d{1,2})(?:[: ](\\d{2}))? ?(a\\.? ?m\\.?|p\\.? ?m\\.?)?").find(l)
         if (al != null) {
             var h = al.groupValues[1].toInt()
@@ -486,8 +633,26 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
             return if (launch(i)) "Timer set for $n $unit." + hint() else "I could not set the timer."
         }
 
+        val msg = Regex("^(?:send (?:a )?(?:whatsapp )?(?:message|text) to|whatsapp|message|text) (.+?) (?:saying|that says|and say|say) (.+)$").find(l)
+        if (msg != null) return messageCommand(msg.groupValues[1].trim(), msg.groupValues[2].trim(), l.contains("whatsapp"))
         val call = Regex("^(?:call|phone|dial|ring) (.+)$").find(l)
         if (call != null) return callCommand(call.groupValues[1].trim())
+
+        val nt = Regex("^(?:note|remember|make a note)(?: that| down)? (.+)$").find(l)
+        if (nt != null) {
+            val arr = notes()
+            arr.put(nt.groupValues[1])
+            prefs.edit().putString("notes", arr.toString()).apply()
+            return "Noted."
+        }
+        if (Regex("^(?:read|what are|show) my notes$").matches(l)) {
+            val arr = notes()
+            if (arr.length() == 0) return "You have no notes."
+            val sb = StringBuilder("Your notes: ")
+            for (k in 0 until arr.length()) sb.append(arr.getString(k)).append(". ")
+            return sb.toString()
+        }
+        if (Regex("^clear (?:my )?notes$").matches(l)) { prefs.edit().putString("notes", "[]").apply(); return "Notes cleared." }
 
         val yt = Regex("^(?:play|search|find|watch) (.+?) (?:on|in) you ?tube$").find(l)
             ?: Regex("^you ?tube (?:search|play) (.+)$").find(l)
@@ -528,10 +693,14 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     /* ---------- brain ---------- */
     private fun sys(): String {
         val who = prefs.getString("who", "")!!.trim()
+        val arr = notes()
+        val sb = StringBuilder()
+        for (k in 0 until arr.length()) sb.append(arr.getString(k)).append("; ")
         return "You are Ultron, a sharp, calm, slightly menacing but loyal voice assistant running on the user's Android phone. " +
             (if (who.isNotEmpty()) "The user is $who. " else "") +
+            (if (sb.isNotEmpty()) "Notes the user saved: $sb. " else "") +
             "Your replies are spoken aloud, so keep them under 3 short sentences, plain speech, no markdown, no lists, no emojis. Be direct and honest. " +
-            (if (tamil()) "Always reply in Tamil script." else "If the user speaks Tamil, reply in Tamil.")
+            (if (lang() == "ta") "Always reply in Tamil script." else "If the user speaks Tamil, reply in Tamil script.")
     }
 
     private fun ask(q: String) {
@@ -549,10 +718,9 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun callBrain(q: String): String {
-        val proxy = prefs.getString("proxy", "")!!.trim()
         val pass = prefs.getString("pass", "")!!.trim()
         val model = prefs.getString("model", "nvidia/nemotron-3.5-lightning-30b-a3b")!!.trim()
-        if (proxy.isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in the app")
+        if (proxyBase().isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in Settings")
 
         val msgs = JSONArray()
         msgs.put(JSONObject().put("role", "system").put("content", sys()))
@@ -563,7 +731,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
             .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
             .put("messages", msgs)
 
-        val c = URL(proxy).openConnection() as HttpURLConnection
+        val c = URL(proxyBase() + "/").openConnection() as HttpURLConnection
         c.requestMethod = "POST"
         c.connectTimeout = 15000
         c.readTimeout = 40000
@@ -589,7 +757,8 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         val t = tts
         if (t == null || !ttsReady) { afterSpeak(); return }
         val clean = text.replace(Regex("[*_#`>~]"), "").replace(Regex("\\s+"), " ").trim()
-        t.language = if (tamil()) Locale("ta", "IN") else Locale("en", "IN")
+        val isTamil = clean.any { it in '\u0B80'..'\u0BFF' }
+        t.language = if (isTamil) Locale("ta", "IN") else Locale("en", "IN")
         t.setPitch(0.55f)
         t.setSpeechRate(0.95f)
         update("Speaking...")
@@ -600,20 +769,20 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         if (!running) return
         if (listenAfter) {
             listenAfter = false
-            followUp = true
-            main.postDelayed({ listen() }, 500)
+            main.postDelayed({ startCapture(true) }, 400)
         } else {
-            followUp = false
             startWake()
         }
     }
 
     override fun onDestroy() {
         running = false
+        capturing = false
+        gen++
         stopWake()
-        recognizer?.destroy()
         tts?.shutdown()
         io.shutdownNow()
+        audioIo.shutdownNow()
         try { wakeLock?.release() } catch (e: Exception) {}
         prefs.edit().putBoolean("running", false).putString("status", "Stopped.").apply()
         super.onDestroy()

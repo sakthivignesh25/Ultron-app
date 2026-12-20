@@ -1,11 +1,18 @@
 package com.sakthi.ultron
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -14,184 +21,311 @@ import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.animation.LinearInterpolator
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
+class OrbView(context: Context) : View(context) {
+    var state = 0 // 0 off, 1 waiting, 2 listening, 3 thinking, 4 speaking
+        set(v) { field = v; invalidate() }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var phase = 0f
+    private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 2200
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = LinearInterpolator()
+        addUpdateListener { phase = it.animatedValue as Float; invalidate() }
+    }
+
+    init {
+        stroke.style = Paint.Style.STROKE
+        stroke.strokeCap = Paint.Cap.ROUND
+        stroke.strokeWidth = 6f * resources.displayMetrics.density
+        stroke.color = Color.parseColor("#FF9A2B")
+    }
+
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); anim.start() }
+    override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val base = Math.min(width, height) * 0.22f
+        val s = (Math.sin(phase * 2.0 * Math.PI) * 0.5 + 0.5).toFloat()
+        val amp = when (state) { 2 -> 0.12f; 4 -> 0.16f; 3 -> 0.05f; 1 -> 0.05f; else -> 0f }
+        val r = base * (1f + amp * s)
+        val cols = when (state) {
+            2 -> intArrayOf(Color.parseColor("#FF8A6B"), Color.parseColor("#E5322D"))
+            3 -> intArrayOf(Color.parseColor("#FFD08A"), Color.parseColor("#FF9A2B"))
+            4 -> intArrayOf(Color.parseColor("#FF9DB8"), Color.parseColor("#E5322D"))
+            1 -> intArrayOf(Color.parseColor("#FFB4A8"), Color.parseColor("#F26B5E"))
+            else -> intArrayOf(Color.parseColor("#E9EDF2"), Color.parseColor("#C5CCD6"))
+        }
+        val glow = cols[1]
+        for (i in 3 downTo 1) {
+            fill.shader = null
+            fill.color = (glow and 0x00FFFFFF) or ((14 * (4 - i)) shl 24)
+            canvas.drawCircle(cx, cy, r + base * 0.28f * i * (0.7f + 0.3f * s), fill)
+        }
+        fill.shader = RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 1.5f, cols[0], cols[1], Shader.TileMode.CLAMP)
+        canvas.drawCircle(cx, cy, r, fill)
+        fill.shader = null
+        if (state == 3) {
+            val rr = r * 1.3f
+            canvas.drawArc(RectF(cx - rr, cy - rr, cx + rr, cy + rr), phase * 360f, 100f, false, stroke)
+        }
+    }
+}
+
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
-    private lateinit var orb: View
-    private lateinit var status: TextView
-    private lateinit var heard: TextView
-    private lateinit var convo: TextView
+    private lateinit var orb: OrbView
+    private lateinit var statusTv: TextView
+    private lateinit var hintTv: TextView
+    private lateinit var heardTv: TextView
+    private lateinit var convoTv: TextView
     private lateinit var go: Button
-    private lateinit var box: LinearLayout
-    private lateinit var tamil: CheckBox
+    private lateinit var mainPage: LinearLayout
+    private lateinit var settingsPage: ScrollView
+    private lateinit var overlayBtn: Button
+    private lateinit var langBtn: Button
     private val fields = HashMap<String, EditText>()
+    private var lang = "en"
+
+    private val INK = Color.parseColor("#14161A")
+    private val GRAY = Color.parseColor("#6B7280")
+    private val BG = Color.parseColor("#F5F6F8")
+    private val RED = Color.parseColor("#E5322D")
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
 
-    private fun label(col: LinearLayout, t: String) {
-        val v = TextView(this)
-        v.text = t
-        v.setTextColor(Color.parseColor("#8f6a6a"))
-        v.textSize = 13f
-        v.setPadding(0, dp(14), 0, dp(4))
-        col.addView(v)
+    private fun round(color: Int, r: Int): GradientDrawable {
+        val g = GradientDrawable()
+        g.setColor(color)
+        g.cornerRadius = dp(r).toFloat()
+        return g
     }
 
-    private fun field(col: LinearLayout, key: String, title: String, secret: Boolean, def: String) {
-        label(col, title)
+    private fun card(parent: LinearLayout): LinearLayout {
+        val c = LinearLayout(this)
+        c.orientation = LinearLayout.VERTICAL
+        c.background = round(Color.WHITE, 18)
+        c.elevation = dp(2).toFloat()
+        c.setPadding(dp(16), dp(14), dp(16), dp(16))
+        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        lp.topMargin = dp(14)
+        c.layoutParams = lp
+        parent.addView(c)
+        return c
+    }
+
+    private fun label(parent: LinearLayout, t: String) {
+        val v = TextView(this)
+        v.text = t
+        v.setTextColor(GRAY)
+        v.textSize = 13f
+        v.setPadding(0, dp(12), 0, dp(4))
+        parent.addView(v)
+    }
+
+    private fun field(parent: LinearLayout, key: String, title: String, secret: Boolean, def: String) {
+        label(parent, title)
         val e = EditText(this)
         e.setText(prefs.getString(key, def))
-        e.setTextColor(Color.parseColor("#f1dcdc"))
-        e.setBackgroundColor(Color.parseColor("#140808"))
-        e.setPadding(dp(12), dp(10), dp(12), dp(10))
+        e.setTextColor(INK)
+        e.background = round(Color.parseColor("#F0F2F5"), 12)
+        e.setPadding(dp(14), dp(12), dp(14), dp(12))
         e.setSingleLine(true)
         if (secret) e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        col.addView(e)
+        parent.addView(e)
         fields[key] = e
     }
 
-    private fun button(col: LinearLayout, t: String, red: Boolean, action: () -> Unit): Button {
+    private fun button(parent: LinearLayout, t: String, dark: Boolean, action: () -> Unit): Button {
         val b = Button(this)
         b.text = t
         b.isAllCaps = false
-        b.setTextColor(if (red) Color.parseColor("#1a0404") else Color.parseColor("#f1dcdc"))
-        b.setBackgroundColor(if (red) Color.parseColor("#ff2b2b") else Color.parseColor("#2a1010"))
-        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        b.textSize = 15f
+        b.setTextColor(if (dark) Color.WHITE else INK)
+        b.background = round(if (dark) INK else Color.parseColor("#EEF0F3"), 14)
+        b.stateListAnimator = null
+        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
         lp.topMargin = dp(12)
         b.layoutParams = lp
         b.setOnClickListener { action() }
-        col.addView(b)
+        parent.addView(b)
         return b
     }
+
+    private fun langLabel() = when (lang) { "ta" -> "Language: Tamil"; "auto" -> "Language: Auto (English + Tamil)"; else -> "Language: English" }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("ultron", MODE_PRIVATE)
+        lang = prefs.getString("lang", "en") ?: "en"
 
-        val scroll = ScrollView(this)
-        scroll.setBackgroundColor(Color.parseColor("#080303"))
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        col.setPadding(dp(20), dp(36), dp(20), dp(40))
-        scroll.addView(col)
+        val root = FrameLayout(this)
+        root.setBackgroundColor(BG)
 
+        /* ---------- main page ---------- */
+        mainPage = LinearLayout(this)
+        mainPage.orientation = LinearLayout.VERTICAL
+        mainPage.setPadding(dp(20), dp(40), dp(20), dp(24))
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
         val title = TextView(this)
-        title.text = "ULTRON"
-        title.setTextColor(Color.parseColor("#ff2b2b"))
-        title.textSize = 20f
-        title.letterSpacing = 0.35f
-        title.gravity = Gravity.CENTER
-        col.addView(title)
+        title.text = "Ultron"
+        title.setTextColor(INK)
+        title.textSize = 24f
+        title.setTypeface(title.typeface, android.graphics.Typeface.BOLD)
+        top.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val gear = TextView(this)
+        gear.text = "\u2699"
+        gear.setTextColor(GRAY)
+        gear.textSize = 28f
+        gear.setPadding(dp(12), 0, dp(4), 0)
+        gear.setOnClickListener { showSettings(true) }
+        top.addView(gear)
+        mainPage.addView(top)
 
-        orb = View(this)
-        val g = GradientDrawable()
-        g.shape = GradientDrawable.OVAL
-        g.setColor(Color.parseColor("#3a2a2a"))
-        orb.background = g
-        val olp = LinearLayout.LayoutParams(dp(110), dp(110))
-        olp.gravity = Gravity.CENTER_HORIZONTAL
-        olp.topMargin = dp(24)
-        olp.bottomMargin = dp(18)
-        orb.layoutParams = olp
-        col.addView(orb)
+        orb = OrbView(this)
+        orb.setOnClickListener { orbTap() }
+        mainPage.addView(orb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        status = TextView(this)
-        status.setTextColor(Color.parseColor("#f1dcdc"))
-        status.textSize = 18f
-        status.gravity = Gravity.CENTER
-        col.addView(status)
+        statusTv = TextView(this)
+        statusTv.setTextColor(INK)
+        statusTv.textSize = 22f
+        statusTv.gravity = Gravity.CENTER
+        mainPage.addView(statusTv)
 
-        heard = TextView(this)
-        heard.setTextColor(Color.parseColor("#7a5a5a"))
-        heard.textSize = 13f
-        heard.gravity = Gravity.CENTER
-        heard.setPadding(0, dp(6), 0, dp(6))
-        col.addView(heard)
+        hintTv = TextView(this)
+        hintTv.setTextColor(GRAY)
+        hintTv.textSize = 13f
+        hintTv.gravity = Gravity.CENTER
+        hintTv.setPadding(0, dp(4), 0, 0)
+        mainPage.addView(hintTv)
 
-        convo = TextView(this)
-        convo.setTextColor(Color.parseColor("#d9c4c4"))
-        convo.textSize = 14f
-        convo.setPadding(0, dp(10), 0, dp(6))
-        col.addView(convo)
+        heardTv = TextView(this)
+        heardTv.setTextColor(Color.parseColor("#9AA1AC"))
+        heardTv.textSize = 12f
+        heardTv.gravity = Gravity.CENTER
+        heardTv.setPadding(0, dp(2), 0, dp(8))
+        mainPage.addView(heardTv)
 
-        go = button(col, "Start Ultron", true) { toggle() }
-        button(col, "Talk now (no wake word)", false) {
-            startService(Intent(this, UltronService::class.java).setAction(UltronService.ACTION_LISTEN))
+        val convoCard = LinearLayout(this)
+        convoCard.orientation = LinearLayout.VERTICAL
+        convoCard.background = round(Color.WHITE, 18)
+        convoCard.elevation = dp(2).toFloat()
+        convoCard.setPadding(dp(16), dp(12), dp(16), dp(12))
+        convoTv = TextView(this)
+        convoTv.setTextColor(INK)
+        convoTv.textSize = 14f
+        convoCard.addView(convoTv)
+        val clp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        clp.bottomMargin = dp(8)
+        mainPage.addView(convoCard, clp)
+
+        go = button(mainPage, "Start Ultron", true) { toggle() }
+        root.addView(mainPage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        /* ---------- settings page ---------- */
+        settingsPage = ScrollView(this)
+        settingsPage.setBackgroundColor(BG)
+        val sc = LinearLayout(this)
+        sc.orientation = LinearLayout.VERTICAL
+        sc.setPadding(dp(20), dp(40), dp(20), dp(40))
+        settingsPage.addView(sc)
+
+        val back = TextView(this)
+        back.text = "\u2039  Settings"
+        back.setTextColor(INK)
+        back.textSize = 22f
+        back.setTypeface(back.typeface, android.graphics.Typeface.BOLD)
+        back.setOnClickListener { save(); showSettings(false) }
+        sc.addView(back)
+
+        val c1 = card(sc)
+        field(c1, "proxy", "Proxy link (Cloudflare Worker)", false, "")
+        field(c1, "pass", "Passcode (ULTRON_PASS)", true, "")
+        field(c1, "model", "NVIDIA model", false, "nvidia/nemotron-3.5-lightning-30b-a3b")
+        field(c1, "who", "Your name (optional)", false, "")
+        field(c1, "wake", "Wake word (add more with commas, e.g. ultron, jarvis)", false, "ultron")
+        langBtn = button(c1, langLabel(), false) {
+            lang = when (lang) { "en" -> "ta"; "ta" -> "auto"; else -> "en" }
+            langBtn.text = langLabel()
         }
+        button(c1, "Save", true) { save(); showSettings(false) }
 
-        val head = TextView(this)
-        head.text = "Settings and permissions  \u25BE"
-        head.setTextColor(Color.parseColor("#ff2b2b"))
-        head.textSize = 15f
-        head.setPadding(0, dp(26), 0, dp(6))
-        col.addView(head)
-
-        box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-        col.addView(box)
-        head.setOnClickListener {
-            box.visibility = if (box.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-
-        field(box, "proxy", "Proxy link (Cloudflare Worker)", false, "")
-        field(box, "pass", "Passcode (ULTRON_PASS)", true, "")
-        field(box, "model", "NVIDIA model", false, "nvidia/nemotron-3.5-lightning-30b-a3b")
-        field(box, "who", "Your name (optional)", false, "")
-        field(box, "wake", "Wake word (add more with commas, e.g. ultron, jarvis)", false, "ultron")
-
-        tamil = CheckBox(this)
-        tamil.text = "Tamil mode (listen and speak Tamil)"
-        tamil.setTextColor(Color.parseColor("#f1dcdc"))
-        tamil.isChecked = prefs.getBoolean("ta", false)
-        tamil.setPadding(0, dp(14), 0, 0)
-        box.addView(tamil)
-
-        button(box, "Save settings", false) { save(); status.text = "Saved." }
-        button(box, "1. Allow phone control (display over other apps)", false) {
+        val c2 = card(sc)
+        val ph = TextView(this)
+        ph.text = "Phone control"
+        ph.setTextColor(INK)
+        ph.textSize = 16f
+        c2.addView(ph)
+        overlayBtn = button(c2, "Display over other apps", false) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
-        button(box, "2. Battery: set Unrestricted", false) {
+        button(c2, "Battery: set Unrestricted", false) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
-        button(box, "3. App permissions (contacts, phone, pop-ups)", false) {
+        button(c2, "App permissions (contacts, phone, pop-ups)", false) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
 
-        if (!prefs.getString("proxy", "").isNullOrEmpty()) box.visibility = View.GONE
+        settingsPage.visibility = View.GONE
+        root.addView(settingsPage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(root)
 
-        setContentView(scroll)
+        if (prefs.getString("proxy", "").isNullOrEmpty()) showSettings(true)
     }
 
-    private fun paint(s: String, running: Boolean) {
-        val c = when {
-            !running -> "#3a2a2a"
-            s.contains("Thinking") -> "#ff9a2b"
-            s.contains("Listening") || s.contains("Speaking") -> "#ff2b2b"
-            else -> "#7a1a1a"
+    private fun showSettings(on: Boolean) {
+        settingsPage.visibility = if (on) View.VISIBLE else View.GONE
+        mainPage.visibility = if (on) View.GONE else View.VISIBLE
+    }
+
+    override fun onBackPressed() {
+        if (settingsPage.visibility == View.VISIBLE) showSettings(false) else super.onBackPressed()
+    }
+
+    private fun orbTap() {
+        if (prefs.getBoolean("running", false)) {
+            startService(Intent(this, UltronService::class.java).setAction(UltronService.ACTION_LISTEN))
+        } else {
+            start()
         }
-        (orb.background as GradientDrawable).setColor(Color.parseColor(c))
     }
 
     private val tick = object : Runnable {
         override fun run() {
             val running = prefs.getBoolean("running", false)
             val s = prefs.getString("status", "Not started") ?: ""
-            status.text = if (running) s else "Stopped. Tap Start."
+            statusTv.text = if (running) s.replace("...", "") else "Stopped"
+            hintTv.text = if (running) "Say the wake word, or tap the orb to talk" else "Tap Start to begin"
             val h = prefs.getString("heard", "") ?: ""
-            heard.text = if (running && h.isNotEmpty()) "Heard: $h" else ""
+            heardTv.text = if (running && h.isNotEmpty()) "Heard: $h" else ""
             val q = prefs.getString("last_q", "") ?: ""
             val a = prefs.getString("last_a", "") ?: ""
-            convo.text = if (q.isEmpty()) "" else "You: $q\nUltron: $a"
+            convoTv.text = if (q.isEmpty()) "Your conversation will appear here." else "You:  $q\n\nUltron:  $a"
             go.text = if (running) "Stop Ultron" else "Start Ultron"
-            paint(s, running)
-            status.postDelayed(this, 700)
+            go.background = round(if (running) RED else INK, 14)
+            orb.state = when {
+                !running -> 0
+                s.contains("Listening") -> 2
+                s.contains("Thinking") -> 3
+                s.contains("Speaking") -> 4
+                else -> 1
+            }
+            overlayBtn.text = "Display over other apps: " + (if (Settings.canDrawOverlays(this@MainActivity)) "ON \u2713" else "OFF (tap to allow)")
+            statusTv.postDelayed(this, 600)
         }
     }
 
@@ -201,14 +335,14 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        status.removeCallbacks(tick)
+        statusTv.removeCallbacks(tick)
         super.onPause()
     }
 
     private fun save() {
         val ed = prefs.edit()
         for ((k, v) in fields) ed.putString(k, v.text.toString().trim())
-        ed.putBoolean("ta", tamil.isChecked)
+        ed.putString("lang", lang)
         ed.apply()
     }
 
@@ -235,7 +369,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launch()
-        else status.text = "Microphone permission is required."
+        else statusTv.text = "Microphone permission is required"
     }
 
     private fun launch() {
