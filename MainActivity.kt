@@ -3,6 +3,7 @@ package com.sakthi.ultron
 import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -13,6 +14,7 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -28,37 +30,88 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 class OrbView(context: Context) : View(context) {
     var state = 0 // 0 off, 1 waiting, 2 listening, 3 thinking, 4 speaking
         set(v) { field = v; invalidate() }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var phase = 0f
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val d = resources.displayMetrics.density
+    private var spin = 0f
+    private var last = 0L
     private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 2200
+        duration = 1000
         repeatCount = ValueAnimator.INFINITE
         interpolator = LinearInterpolator()
-        addUpdateListener { phase = it.animatedValue as Float; invalidate() }
+        addUpdateListener { invalidate() }
     }
 
     init {
-        stroke.style = Paint.Style.STROKE
-        stroke.strokeCap = Paint.Cap.ROUND
-        stroke.strokeWidth = 6f * resources.displayMetrics.density
-        stroke.color = Color.parseColor("#FF9A2B")
+        line.style = Paint.Style.STROKE
+        line.strokeCap = Paint.Cap.ROUND
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); anim.start() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); last = 0L; anim.start() }
     override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
 
+    private fun al(color: Int, alpha: Int) = (color and 0x00FFFFFF) or (alpha shl 24)
+
     override fun onDraw(canvas: Canvas) {
+        val now = System.nanoTime()
+        val dt = if (last == 0L) 0f else (now - last) / 1e9f
+        last = now
+        val speed = when (state) { 2 -> 55f; 3 -> 150f; 4 -> 70f; 1 -> 20f; else -> 6f }
+        spin += dt * speed
+
         val cx = width / 2f
         val cy = height / 2f
-        val base = Math.min(width, height) * 0.22f
-        val s = (Math.sin(phase * 2.0 * Math.PI) * 0.5 + 0.5).toFloat()
-        val amp = when (state) { 2 -> 0.12f; 4 -> 0.16f; 3 -> 0.05f; 1 -> 0.05f; else -> 0f }
-        val r = base * (1f + amp * s)
+        val rad = Math.min(width, height) / 2f
+        val ink = Color.parseColor("#1B2333")
+        val accent = if (state == 0) Color.parseColor("#B8C0CC") else Color.parseColor("#00B8D9")
+        val lvl = if (state == 2) UltronService.level else 0f
+        val wob = Math.abs(Math.sin(spin * 0.08)).toFloat()
+        val amp = when (state) { 2 -> 0.08f + 0.30f * lvl; 4 -> 0.05f + 0.12f * wob; 3 -> 0.03f; 1 -> 0.04f * wob; else -> 0f }
+        val r = rad * 0.27f * (1f + amp)
+
+        // HUD tick ring
+        val tr = rad * 0.97f
+        line.strokeWidth = 1.4f * d
+        for (i in 0 until 72) {
+            val ang = Math.toRadians(i * 5.0 + spin * 0.15)
+            val len = (if (i % 6 == 0) 10f else 5f) * d
+            line.color = al(ink, if (i % 6 == 0) 70 else 35)
+            val c = Math.cos(ang).toFloat()
+            val s = Math.sin(ang).toFloat()
+            canvas.drawLine(cx + c * tr, cy + s * tr, cx + c * (tr - len), cy + s * (tr - len), line)
+        }
+
+        // tilted orbits with satellites
+        val tilts = floatArrayOf(20f, 80f, 140f)
+        val radii = floatArrayOf(rad * 0.84f, rad * 0.70f, rad * 0.56f)
+        for (k in 0..2) {
+            canvas.save()
+            canvas.rotate(tilts[k] + spin * (if (k == 1) -0.12f else 0.10f), cx, cy)
+            val ra = radii[k]
+            val rb = ra * 0.36f
+            line.strokeWidth = 1.2f * d
+            line.color = al(ink, 55)
+            canvas.drawOval(RectF(cx - ra, cy - rb, cx + ra, cy + rb), line)
+            val t = Math.toRadians(spin * (1.4 + k * 0.6) * (if (k == 1) -1 else 1) + k * 120.0)
+            val sx = cx + (ra * Math.cos(t)).toFloat()
+            val sy = cy + (rb * Math.sin(t)).toFloat()
+            fill.shader = null
+            fill.color = al(accent, 60)
+            canvas.drawCircle(sx, sy, 9f * d, fill)
+            fill.color = accent
+            canvas.drawCircle(sx, sy, 4.2f * d, fill)
+            canvas.restore()
+        }
+
+        // glowing core
         val cols = when (state) {
             2 -> intArrayOf(Color.parseColor("#FF8A6B"), Color.parseColor("#E5322D"))
             3 -> intArrayOf(Color.parseColor("#FFD08A"), Color.parseColor("#FF9A2B"))
@@ -66,18 +119,21 @@ class OrbView(context: Context) : View(context) {
             1 -> intArrayOf(Color.parseColor("#FFB4A8"), Color.parseColor("#F26B5E"))
             else -> intArrayOf(Color.parseColor("#E9EDF2"), Color.parseColor("#C5CCD6"))
         }
-        val glow = cols[1]
         for (i in 3 downTo 1) {
             fill.shader = null
-            fill.color = (glow and 0x00FFFFFF) or ((14 * (4 - i)) shl 24)
-            canvas.drawCircle(cx, cy, r + base * 0.28f * i * (0.7f + 0.3f * s), fill)
+            fill.color = al(cols[1], 12 * (4 - i))
+            canvas.drawCircle(cx, cy, r + rad * 0.07f * i, fill)
         }
         fill.shader = RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 1.5f, cols[0], cols[1], Shader.TileMode.CLAMP)
         canvas.drawCircle(cx, cy, r, fill)
         fill.shader = null
+        fill.color = al(Color.WHITE, 90)
+        canvas.drawCircle(cx - r * 0.32f, cy - r * 0.36f, r * 0.16f, fill)
         if (state == 3) {
-            val rr = r * 1.3f
-            canvas.drawArc(RectF(cx - rr, cy - rr, cx + rr, cy + rr), phase * 360f, 100f, false, stroke)
+            line.color = accent
+            line.strokeWidth = 4f * d
+            val rr = r * 1.35f
+            canvas.drawArc(RectF(cx - rr, cy - rr, cx + rr, cy + rr), spin * 2f, 110f, false, line)
         }
     }
 }
@@ -102,6 +158,7 @@ class MainActivity : Activity() {
     private val GRAY = Color.parseColor("#6B7280")
     private val BG = Color.parseColor("#F5F6F8")
     private val RED = Color.parseColor("#E5322D")
+    private val DEFAULT_MODELS = "meta/llama-3.3-70b-instruct, nvidia/nemotron-3.5-lightning-30b-a3b"
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
 
@@ -182,10 +239,11 @@ class MainActivity : Activity() {
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
         val title = TextView(this)
-        title.text = "Ultron"
+        title.text = "ULTRON"
         title.setTextColor(INK)
-        title.textSize = 24f
-        title.setTypeface(title.typeface, android.graphics.Typeface.BOLD)
+        title.textSize = 20f
+        title.letterSpacing = 0.35f
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         top.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         val gear = TextView(this)
         gear.text = "\u2699"
@@ -204,12 +262,14 @@ class MainActivity : Activity() {
         statusTv.setTextColor(INK)
         statusTv.textSize = 22f
         statusTv.gravity = Gravity.CENTER
+        statusTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         mainPage.addView(statusTv)
 
         hintTv = TextView(this)
         hintTv.setTextColor(GRAY)
-        hintTv.textSize = 13f
+        hintTv.textSize = 12f
         hintTv.gravity = Gravity.CENTER
+        hintTv.setTypeface(Typeface.MONOSPACE)
         hintTv.setPadding(0, dp(4), 0, 0)
         mainPage.addView(hintTv)
 
@@ -217,6 +277,7 @@ class MainActivity : Activity() {
         heardTv.setTextColor(Color.parseColor("#9AA1AC"))
         heardTv.textSize = 12f
         heardTv.gravity = Gravity.CENTER
+        heardTv.setTypeface(Typeface.MONOSPACE)
         heardTv.setPadding(0, dp(2), 0, dp(8))
         mainPage.addView(heardTv)
 
@@ -248,21 +309,32 @@ class MainActivity : Activity() {
         back.text = "\u2039  Settings"
         back.setTextColor(INK)
         back.textSize = 22f
-        back.setTypeface(back.typeface, android.graphics.Typeface.BOLD)
+        back.setTypeface(back.typeface, Typeface.BOLD)
         back.setOnClickListener { save(); showSettings(false) }
         sc.addView(back)
 
         val c1 = card(sc)
         field(c1, "proxy", "Proxy link (Cloudflare Worker)", false, "")
         field(c1, "pass", "Passcode (ULTRON_PASS)", true, "")
-        field(c1, "model", "NVIDIA model", false, "nvidia/nemotron-3.5-lightning-30b-a3b")
-        field(c1, "who", "Your name (optional)", false, "")
+        field(c1, "who", "Your name", false, "")
+        field(c1, "home", "Home city (for weather)", false, "")
         field(c1, "wake", "Wake word (add more with commas, e.g. ultron, jarvis)", false, "ultron")
         langBtn = button(c1, langLabel(), false) {
             lang = when (lang) { "en" -> "ta"; "ta" -> "auto"; else -> "en" }
             langBtn.text = langLabel()
         }
-        button(c1, "Save", true) { save(); showSettings(false) }
+
+        val c3 = card(sc)
+        val bh = TextView(this)
+        bh.text = "Brain"
+        bh.setTextColor(INK)
+        bh.textSize = 16f
+        c3.addView(bh)
+        field(c3, "models", "Models, best first (comma separated)", false, DEFAULT_MODELS)
+        button(c3, "Browse NVIDIA models", false) { browseModels() }
+
+        val c1b = card(sc)
+        button(c1b, "Save", true) { save(); showSettings(false) }
 
         val c2 = card(sc)
         val ph = TextView(this)
@@ -296,6 +368,45 @@ class MainActivity : Activity() {
         if (settingsPage.visibility == View.VISIBLE) showSettings(false) else super.onBackPressed()
     }
 
+    private fun browseModels() {
+        val proxy = (fields["proxy"]?.text?.toString() ?: "").trim().trimEnd('/')
+        val pass = (fields["pass"]?.text?.toString() ?: "").trim()
+        if (proxy.isEmpty() || pass.isEmpty()) {
+            Toast.makeText(this, "Fill proxy link and passcode first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Loading models...", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val c = URL("$proxy/models").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 15000
+                c.readTimeout = 20000
+                c.doOutput = true
+                c.setRequestProperty("X-Ultron-Pass", pass)
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write("{}".toByteArray()) }
+                val txt = (if (c.responseCode in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                val arr = JSONObject(txt).getJSONArray("ids")
+                val skip = Regex("embed|rerank|reward|guard|clip|parse|retriev|safety|stable|flux|sdxl|whisper|tts|riva|asr|vila|neva|cosmos|fuyu|kosmos|paligemma")
+                val ids = ArrayList<CharSequence>()
+                for (i in 0 until arr.length()) {
+                    val id = arr.getString(i)
+                    if (!skip.containsMatchIn(id.lowercase())) ids.add(id)
+                }
+                runOnUiThread {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Pick your main model")
+                        .setItems(ids.toTypedArray()) { _, which ->
+                            fields["models"]?.setText(ids[which].toString() + ", nvidia/nemotron-3.5-lightning-30b-a3b")
+                        }.show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Could not load models. Update the Worker code first.", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
     private fun orbTap() {
         if (prefs.getBoolean("running", false)) {
             startService(Intent(this, UltronService::class.java).setAction(UltronService.ACTION_LISTEN))
@@ -308,10 +419,10 @@ class MainActivity : Activity() {
         override fun run() {
             val running = prefs.getBoolean("running", false)
             val s = prefs.getString("status", "Not started") ?: ""
-            statusTv.text = if (running) s.replace("...", "") else "Stopped"
-            hintTv.text = if (running) "Say the wake word, or tap the orb to talk" else "Tap Start to begin"
+            statusTv.text = if (running) s.replace("...", "").uppercase() else "STOPPED"
+            hintTv.text = if (running) "say the wake word or tap the orb" else "tap start to begin"
             val h = prefs.getString("heard", "") ?: ""
-            heardTv.text = if (running && h.isNotEmpty()) "Heard: $h" else ""
+            heardTv.text = if (running && h.isNotEmpty()) "heard: $h" else ""
             val q = prefs.getString("last_q", "") ?: ""
             val a = prefs.getString("last_a", "") ?: ""
             convoTv.text = if (q.isEmpty()) "Your conversation will appear here." else "You:  $q\n\nUltron:  $a"
@@ -320,7 +431,7 @@ class MainActivity : Activity() {
             orb.state = when {
                 !running -> 0
                 s.contains("Listening") -> 2
-                s.contains("Thinking") -> 3
+                s.contains("Thinking") || s.contains("Looking") -> 3
                 s.contains("Speaking") -> 4
                 else -> 1
             }
@@ -369,7 +480,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launch()
-        else statusTv.text = "Microphone permission is required"
+        else statusTv.text = "MICROPHONE PERMISSION NEEDED"
     }
 
     private fun launch() {

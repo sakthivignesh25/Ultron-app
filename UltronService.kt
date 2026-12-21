@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.app.SearchManager
+import android.provider.MediaStore
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioFormat
@@ -66,6 +68,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     @Volatile private var gen = 0
     private var listenAfter = false
     private var pending: (() -> Unit)? = null
+    private var afterAction: (() -> Unit)? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val history = ArrayList<Pair<String, String>>()
     private var voskModel: Model? = null
@@ -291,6 +294,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
                 }
                 out.write(bb)
                 val rms = Math.sqrt(sum / n)
+                level = (rms / 2500.0).coerceIn(0.0, 1.0).toFloat()
                 val now = System.currentTimeMillis()
                 val elapsed = now - start
                 if (elapsed < 300) { noise += rms; noiseN++; continue }
@@ -307,6 +311,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
             if (my != gen || speechStart < 0 || lastVoice - speechStart < 180) return null
             return out.toByteArray()
         } finally {
+            level = 0f
             try { rec.stop() } catch (e: Exception) {}
             rec.release()
         }
@@ -690,26 +695,202 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         return null
     }
 
-    /* ---------- brain ---------- */
+    /* ---------- brain: friend + phone-action router ---------- */
+    private class Resp(val say: String, val act: JSONObject?)
+
+    private fun models(): List<String> {
+        val l = (prefs.getString("models", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        return if (l.isEmpty()) listOf("meta/llama-3.3-70b-instruct", "nvidia/nemotron-3.5-lightning-30b-a3b") else l
+    }
+
     private fun sys(): String {
         val who = prefs.getString("who", "")!!.trim()
+        val home = prefs.getString("home", "")!!.trim()
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val batt = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val now = SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.getDefault()).format(Date())
         val arr = notes()
+        val nt = StringBuilder()
+        for (k in 0 until arr.length()) nt.append(arr.getString(k)).append("; ")
+        val tools = """
+Tools you can put in "do" (use exactly these field names):
+{"type":"open_app","name":"whatsapp"}
+{"type":"call","who":"name or number"}
+{"type":"message","who":"name","text":"message text","app":"whatsapp"}   (app is whatsapp or sms)
+{"type":"alarm","hour":7,"minute":30}   (24 hour clock)
+{"type":"timer","seconds":300,"label":"tea"}
+{"type":"flashlight","on":true}
+{"type":"volume","level":60}   or   {"type":"volume","dir":"up"}   (dir is up or down)
+{"type":"media","cmd":"pause"}   (pause, play, next, previous)
+{"type":"play_music","query":"song or artist"}   (starts playing it in the music app)
+{"type":"youtube","query":"..."}
+{"type":"navigate","place":"..."}
+{"type":"google","query":"..."}
+{"type":"settings","page":"wifi"}   (wifi, bluetooth, location, settings)
+{"type":"note","text":"..."}
+{"type":"identify_song"}   (listens to music playing nearby and names it)
+{"type":"search","query":"..."}   (look up facts; you will then receive the results)
+{"type":"weather","place":"Chennai"}   (you will then receive the weather data)
+""".trimIndent()
         val sb = StringBuilder()
-        for (k in 0 until arr.length()) sb.append(arr.getString(k)).append("; ")
-        return "You are Ultron, a sharp, calm, slightly menacing but loyal voice assistant running on the user's Android phone. " +
-            (if (who.isNotEmpty()) "The user is $who. " else "") +
-            (if (sb.isNotEmpty()) "Notes the user saved: $sb. " else "") +
-            "Your replies are spoken aloud, so keep them under 3 short sentences, plain speech, no markdown, no lists, no emojis. Be direct and honest. " +
-            (if (lang() == "ta") "Always reply in Tamil script." else "If the user speaks Tamil, reply in Tamil script.")
+        sb.append("You are Ultron, ").append(if (who.isNotEmpty()) "$who's" else "the user's")
+        sb.append(" close friend and personal AI who lives inside their Android phone. ")
+        sb.append("Talk like a warm, funny, real friend: casual, natural, never robotic or formal, with a bit of banter. ")
+        sb.append("Your words are spoken aloud: usually 1 to 3 short sentences, up to 6 if they ask you to explain; no lists, no markdown, no emojis. ")
+        sb.append("Share real opinions and recommendations, and use what you know. If the user mixes Tamil and English, reply the same way (Tamil in Tamil script). ")
+        sb.append("You CAN control this phone with the tools below. NEVER say you have no access, can't do it, or that you are just an AI for anything the tools cover. Just do it. ")
+        sb.append("Reply with exactly ONE JSON object and nothing else: {\"say\":\"what you speak\",\"do\":null}. ")
+        sb.append("Put a tool object in \"do\" when the user wants something done, with a short friendly \"say\". Use \"do\":null for normal chat.\n")
+        sb.append(tools).append("\n")
+        sb.append("Rules: for facts that may be recent or that you are not sure about (news, sports, prices, songs, lyrics, movies, people), FIRST reply {\"say\":\"\",\"do\":{\"type\":\"search\",\"query\":\"...\"}}. ")
+        sb.append("For weather use the weather tool. You cannot sing or hum, but you can tell who sang what and play any song with play_music. ")
+        sb.append("Never mention JSON or tools to the user.\n")
+        sb.append("Context: it is ").append(now).append(". Phone battery ").append(batt).append("%. ")
+        if (home.isNotEmpty()) sb.append("The user lives in ").append(home).append(". ")
+        if (nt.isNotEmpty()) sb.append("Notes the user saved: ").append(nt).append(". ")
+        return sb.toString()
+    }
+
+    private fun errMsg(txt: String, code: Int): String =
+        try { JSONObject(txt).getJSONObject("error").getString("message") } catch (e: Exception) { "HTTP $code" }
+
+    private fun chat(msgs: JSONArray): String {
+        val pass = prefs.getString("pass", "")!!.trim()
+        if (proxyBase().isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in Settings")
+        var lastErr = "no model answered"
+        val list = models()
+        for ((idx, model) in list.withIndex()) {
+            try {
+                val body = JSONObject().put("model", model).put("stream", false)
+                    .put("max_tokens", 450).put("temperature", 0.7).put("messages", msgs)
+                if (model.contains("nemotron")) body.put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+                val c = URL(proxyBase() + "/").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 15000
+                c.readTimeout = if (idx < list.size - 1) 25000 else 40000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("X-Ultron-Pass", pass)
+                c.outputStream.use { it.write(body.toString().toByteArray()) }
+                val code = c.responseCode
+                val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                if (code !in 200..299) { lastErr = errMsg(txt, code); continue }
+                val content = JSONObject(txt).getJSONArray("choices").getJSONObject(0)
+                    .getJSONObject("message").optString("content", "")
+                val cleaned = content.replace(Regex("(?s)<think>.*?</think>"), "").trim()
+                if (cleaned.isEmpty()) { lastErr = "empty answer from $model"; continue }
+                return cleaned
+            } catch (e: Exception) {
+                lastErr = e.message ?: e.toString()
+            }
+        }
+        throw Exception(lastErr)
+    }
+
+    private fun parse(raw: String): Resp {
+        val s = raw.indexOf('{')
+        val e = raw.lastIndexOf('}')
+        if (s >= 0 && e > s) {
+            try {
+                val o = JSONObject(raw.substring(s, e + 1))
+                val say = o.optString("say", "").trim()
+                val act = o.optJSONObject("do")
+                if (say.isNotEmpty() || act != null) return Resp(say, act)
+            } catch (ex: Exception) {}
+            val m = Regex("\"say\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(raw)
+            if (m != null) return Resp(m.groupValues[1].replace("\\\"", "\"").replace("\\n", " "), null)
+        }
+        return Resp(raw.replace(Regex("```(json)?"), "").trim(), null)
+    }
+
+    private fun llm(q: String, extra: String?): Resp {
+        val msgs = JSONArray()
+        msgs.put(JSONObject().put("role", "system").put("content", sys()))
+        for (h in history.takeLast(12)) msgs.put(JSONObject().put("role", h.first).put("content", h.second))
+        msgs.put(JSONObject().put("role", "user").put("content", if (extra == null) q else q + "\n\n" + extra))
+        return parse(chat(msgs))
+    }
+
+    private fun httpGet(u: String): String {
+        val c = URL(u).openConnection() as HttpURLConnection
+        c.connectTimeout = 12000
+        c.readTimeout = 12000
+        c.setRequestProperty("User-Agent", "UltronApp/1.0")
+        val code = c.responseCode
+        return (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+    }
+
+    private fun webSearch(q: String): String {
+        val pass = prefs.getString("pass", "")!!.trim()
+        val c = URL(proxyBase() + "/search").openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 15000
+        c.readTimeout = 25000
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("X-Ultron-Pass", pass)
+        c.outputStream.use { it.write(JSONObject().put("q", q).toString().toByteArray()) }
+        val code = c.responseCode
+        val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code !in 200..299) return "Search is not available right now."
+        return JSONObject(txt).optString("text", "No results.").take(2500)
+    }
+
+    private fun wmo(code: Int): String = when (code) {
+        0 -> "clear sky"
+        1, 2, 3 -> "partly cloudy"
+        45, 48 -> "foggy"
+        in 51..57 -> "drizzle"
+        in 61..67 -> "rain"
+        in 71..77 -> "snow"
+        in 80..82 -> "rain showers"
+        in 95..99 -> "thunderstorm"
+        else -> "mixed weather"
+    }
+
+    private fun weather(placeIn: String): String {
+        var place = placeIn.trim()
+        if (place.isEmpty()) place = prefs.getString("home", "")!!.trim()
+        if (place.isEmpty()) return "No city given. Ask the user which city."
+        val g = JSONObject(httpGet("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + URLEncoder.encode(place, "UTF-8")))
+        val r = g.optJSONArray("results") ?: return "Could not find a place called $place."
+        val p = r.getJSONObject(0)
+        val lat = p.getDouble("latitude")
+        val lon = p.getDouble("longitude")
+        val w = JSONObject(httpGet("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m" +
+            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2"))
+        val cur = w.getJSONObject("current")
+        val daily = w.getJSONObject("daily")
+        return "Place: " + p.optString("name") + ". Now " + cur.getDouble("temperature_2m") + " C, feels like " +
+            cur.getDouble("apparent_temperature") + " C, " + wmo(cur.getInt("weather_code")) + ", humidity " +
+            cur.getInt("relative_humidity_2m") + "%, wind " + cur.getDouble("wind_speed_10m") + " km/h. Today max " +
+            daily.getJSONArray("temperature_2m_max").getDouble(0) + " C, min " + daily.getJSONArray("temperature_2m_min").getDouble(0) +
+            " C, chance of rain " + daily.getJSONArray("precipitation_probability_max").getInt(0) + "%."
     }
 
     private fun ask(q: String) {
         update("Thinking...")
         io.execute {
             try {
-                val answer = callBrain(q)
-                history.add(Pair("user", q)); history.add(Pair("assistant", answer))
-                main.post { reply(answer, true) }
+                var resp = llm(q, null)
+                var rounds = 0
+                while (rounds < 2) {
+                    val a = resp.act ?: break
+                    val t = a.optString("type")
+                    val extra: String = when (t) {
+                        "search" -> "Search results for \"" + a.optString("query") + "\":\n" + webSearch(a.optString("query"))
+                        "weather" -> "Weather data:\n" + weather(a.optString("place"))
+                        else -> ""
+                    }
+                    if (extra.isEmpty()) break
+                    update("Looking it up...")
+                    resp = llm(q, extra + "\n\nNow answer the user's request in your friendly voice using this information. Reply with JSON and \"do\":null.")
+                    rounds++
+                }
+                val fin = resp
+                history.add(Pair("user", q)); history.add(Pair("assistant", fin.say))
+                main.post { finish(fin) }
             } catch (e: Exception) {
                 val m = e.message ?: "unknown error"
                 main.post { update("Error: $m"); reply("I hit an error. $m", false) }
@@ -717,38 +898,164 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun callBrain(q: String): String {
+    private fun finish(r: Resp) {
+        val act = r.act
+        var say = r.say
+        var type = ""
+        if (act != null) {
+            type = act.optString("type")
+            val out = perform(act)
+            if (out != null) say = out
+        }
+        if (say.isEmpty()) say = "Hmm, I could not work that out. Try again?"
+        val launchy = setOf("open_app", "play_music", "youtube", "navigate", "google", "message", "call", "settings", "alarm", "timer")
+        if (launchy.contains(type)) say += hint()
+        reply(say, pending != null || act == null)
+    }
+
+    private fun youtubeSearch(q: String) {
+        val url = "https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8")
+        val a = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage("com.google.android.youtube")
+        if (!launch(a)) launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+
+    private fun navigateTo(q: String) {
+        val a = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + URLEncoder.encode(q, "UTF-8")))
+            .setPackage("com.google.android.apps.maps")
+        if (!launch(a)) launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + URLEncoder.encode(q, "UTF-8"))))
+    }
+
+    private fun googleIt(q: String) {
+        launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + URLEncoder.encode(q, "UTF-8"))))
+    }
+
+    private fun playMusic(q: String): Boolean {
+        val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+        i.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+        i.putExtra(SearchManager.QUERY, q)
+        if (launch(i)) return true
+        youtubeSearch(q)
+        return true
+    }
+
+    private fun setAlarmAct(h: Int, mi: Int): String? {
+        if (h !in 0..23 || mi !in 0..59) return "I did not get the alarm time."
+        val i = Intent(AlarmClock.ACTION_SET_ALARM)
+            .putExtra(AlarmClock.EXTRA_HOUR, h)
+            .putExtra(AlarmClock.EXTRA_MINUTES, mi)
+            .putExtra(AlarmClock.EXTRA_MESSAGE, "Ultron")
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        return if (launch(i)) null else "I could not set the alarm."
+    }
+
+    private fun perform(a: JSONObject): String? {
+        when (a.optString("type")) {
+            "open_app" -> {
+                val name = a.optString("name").trim()
+                if (name.isEmpty()) return null
+                val si = settingsIntent(name.lowercase())
+                if (si != null) return if (launch(si)) null else "I could not open settings."
+                val app = findApp(name) ?: return "I could not find an app called $name."
+                return if (launch(app.second)) null else "I could not open " + app.first + "."
+            }
+            "call" -> return callCommand(a.optString("who").trim())
+            "message" -> return messageCommand(a.optString("who").trim(), a.optString("text").trim(), a.optString("app").lowercase().contains("whatsapp"))
+            "alarm" -> return setAlarmAct(a.optInt("hour", -1), a.optInt("minute", 0))
+            "timer" -> {
+                val secs = a.optInt("seconds", 0)
+                if (secs <= 0) return "I did not get the timer length."
+                val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                    .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "Ultron"))
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                return if (launch(i)) null else "I could not set the timer."
+            }
+            "flashlight" -> return try { torch(a.optBoolean("on", true)); null } catch (e: Exception) { "I could not use the flashlight." }
+            "volume" -> {
+                if (a.has("level")) setVolume(a.optInt("level", 50)) else stepVolume(a.optString("dir") != "down")
+                return null
+            }
+            "media" -> {
+                when (a.optString("cmd")) {
+                    "pause" -> mediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+                    "play" -> mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+                    "next" -> mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                    "previous" -> mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                }
+                return null
+            }
+            "play_music" -> return if (playMusic(a.optString("query"))) null else "I could not start the music."
+            "youtube" -> { youtubeSearch(a.optString("query")); return null }
+            "navigate" -> { navigateTo(a.optString("place")); return null }
+            "google" -> { googleIt(a.optString("query")); return null }
+            "settings" -> {
+                val si = settingsIntent(a.optString("page").lowercase())
+                return if (si != null && launch(si)) null else "I could not open that setting."
+            }
+            "note" -> {
+                val arr = notes()
+                arr.put(a.optString("text"))
+                prefs.edit().putString("notes", arr.toString()).apply()
+                return null
+            }
+            "identify_song" -> { afterAction = { identifySong() }; return null }
+        }
+        return null
+    }
+
+    /* ---------- song recognition ---------- */
+    private fun recordFixed(ms: Long): ByteArray? {
+        val rate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, rate / 5 * 2) * 2)
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return null }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(rate / 50 * 2)
+        try {
+            rec.startRecording()
+            val end = System.currentTimeMillis() + ms
+            while (running && System.currentTimeMillis() < end) {
+                val n = rec.read(buf, 0, buf.size)
+                if (n > 0) out.write(buf, 0, n) else if (n < 0) break
+            }
+            return out.toByteArray()
+        } finally {
+            try { rec.stop() } catch (e: Exception) {}
+            rec.release()
+        }
+    }
+
+    private fun identifySong() {
+        if (!running) return
+        stopWake()
+        update("Listening to the music...")
+        audioIo.execute {
+            val pcm = try { recordFixed(11000) } catch (e: Exception) { null }
+            if (pcm == null) { main.post { reply("I could not use the microphone.", false) }; return@execute }
+            update("Thinking...")
+            io.execute {
+                val msg = try { songLookup(wav(pcm)) } catch (e: Exception) { "Song recognition failed: " + (e.message ?: "") }
+                main.post { reply(msg, false) }
+            }
+        }
+    }
+
+    private fun songLookup(audio: ByteArray): String {
         val pass = prefs.getString("pass", "")!!.trim()
-        val model = prefs.getString("model", "nvidia/nemotron-3.5-lightning-30b-a3b")!!.trim()
-        if (proxyBase().isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in Settings")
-
-        val msgs = JSONArray()
-        msgs.put(JSONObject().put("role", "system").put("content", sys()))
-        for (h in history.takeLast(10)) msgs.put(JSONObject().put("role", h.first).put("content", h.second))
-        msgs.put(JSONObject().put("role", "user").put("content", q))
-        val body = JSONObject()
-            .put("model", model).put("stream", false).put("max_tokens", 500).put("temperature", 0.7)
-            .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-            .put("messages", msgs)
-
-        val c = URL(proxyBase() + "/").openConnection() as HttpURLConnection
+        val c = URL(proxyBase() + "/song").openConnection() as HttpURLConnection
         c.requestMethod = "POST"
         c.connectTimeout = 15000
         c.readTimeout = 40000
         c.doOutput = true
-        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("Content-Type", "audio/wav")
         c.setRequestProperty("X-Ultron-Pass", pass)
-        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        c.outputStream.use { it.write(audio) }
         val code = c.responseCode
         val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-        if (code !in 200..299) {
-            val msg = try { JSONObject(txt).getJSONObject("error").getString("message") } catch (e: Exception) { "HTTP $code" }
-            throw Exception(msg)
-        }
-        val content = JSONObject(txt).getJSONArray("choices").getJSONObject(0)
-            .getJSONObject("message").optString("content", "").trim()
-        if (content.isEmpty()) throw Exception("Model sent an empty answer")
-        return content
+        if (code !in 200..299) throw Exception(errMsg(txt, code))
+        val t = JSONObject(txt).optString("text", "").trim()
+        return if (t.isEmpty()) "I could not recognize that one. Try again closer to the music." else "That sounds like $t."
     }
 
     /* ---------- speech out ---------- */
@@ -759,14 +1066,16 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         val clean = text.replace(Regex("[*_#`>~]"), "").replace(Regex("\\s+"), " ").trim()
         val isTamil = clean.any { it in '\u0B80'..'\u0BFF' }
         t.language = if (isTamil) Locale("ta", "IN") else Locale("en", "IN")
-        t.setPitch(0.55f)
-        t.setSpeechRate(0.95f)
+        t.setPitch(0.62f)
+        t.setSpeechRate(1.0f)
         update("Speaking...")
         t.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "u")
     }
 
     private fun afterSpeak() {
         if (!running) return
+        val act = afterAction
+        if (act != null) { afterAction = null; act(); return }
         if (listenAfter) {
             listenAfter = false
             main.postDelayed({ startCapture(true) }, 400)
@@ -789,6 +1098,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     }
 
     companion object {
+        @Volatile var level = 0f
         const val CHANNEL = "ultron"
         const val ID = 1
         const val ACTION_LISTEN = "com.sakthi.ultron.LISTEN"
