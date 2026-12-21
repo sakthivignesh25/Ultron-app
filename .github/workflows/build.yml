@@ -1,0 +1,38 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arrange project files
+        run: |
+          mkdir -p app/src/main/java/com/sakthi/ultron app/src/main/assets
+          for f in build.gradle*.kts; do
+            if grep -q "namespace" "$f"; then cp "$f" app/build.gradle.kts; else cp "$f" /tmp/root.kts; fi
+          done
+          rm -f build.gradle*.kts
+          cp /tmp/root.kts build.gradle.kts
+          if [ -f AndroidManifest.xml ]; then mv AndroidManifest.xml app/src/main/AndroidManifest.xml; fi
+          if [ -f MainActivity.kt ]; then mv MainActivity.kt app/src/main/java/com/sakthi/ultron/; fi
+          if [ -f UltronService.kt ]; then mv UltronService.kt app/src/main/java/com/sakthi/ultron/; fi
+          find . -path ./.git -prune -o -type f -print | sort
+      - name: Use fixed signing key
+        run: |
+          if [ -f debug.keystore ]; then mkdir -p ~/.android && cp debug.keystore ~/.android/debug.keystore; echo "using fixed key"; else echo "no fixed key found"; fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Download wake word model
+        run: |
+          cd app/src/main/assets
+          (curl -fL -o m.zip htt
