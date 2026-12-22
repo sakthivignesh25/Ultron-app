@@ -29,6 +29,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.speech.tts.TextToSpeech
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
@@ -38,6 +40,7 @@ import java.net.URL
 class OrbView(context: Context) : View(context) {
     var state = 0 // 0 off, 1 waiting, 2 listening, 3 thinking, 4 speaking
         set(v) { field = v; invalidate() }
+    var bubble = false
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG)
     private val d = resources.displayMetrics.density
@@ -69,20 +72,28 @@ class OrbView(context: Context) : View(context) {
 
         val cx = width / 2f
         val cy = height / 2f
-        val rad = Math.min(width, height) / 2f
+        val rad = Math.min(width, height) / 2f * (if (bubble) 0.92f else 1f)
+        val sc = if (bubble) 0.5f else 1f
         val ink = Color.parseColor("#1B2333")
         val accent = if (state == 0) Color.parseColor("#B8C0CC") else Color.parseColor("#00B8D9")
         val lvl = if (state == 2) UltronService.level else 0f
         val wob = Math.abs(Math.sin(spin * 0.08)).toFloat()
         val amp = when (state) { 2 -> 0.08f + 0.30f * lvl; 4 -> 0.05f + 0.12f * wob; 3 -> 0.03f; 1 -> 0.04f * wob; else -> 0f }
-        val r = rad * 0.27f * (1f + amp)
+        val r = rad * (if (bubble) 0.34f else 0.27f) * (1f + amp)
+        if (bubble) {
+            fill.shader = null
+            fill.color = al(Color.BLACK, 40)
+            canvas.drawCircle(cx, cy + 2f * d, rad, fill)
+            fill.color = al(Color.WHITE, 245)
+            canvas.drawCircle(cx, cy, rad * 0.97f, fill)
+        }
 
         // HUD tick ring
         val tr = rad * 0.97f
-        line.strokeWidth = 1.4f * d
+        line.strokeWidth = 1.4f * d * sc
         for (i in 0 until 72) {
             val ang = Math.toRadians(i * 5.0 + spin * 0.15)
-            val len = (if (i % 6 == 0) 10f else 5f) * d
+            val len = (if (i % 6 == 0) 10f else 5f) * d * sc
             line.color = al(ink, if (i % 6 == 0) 70 else 35)
             val c = Math.cos(ang).toFloat()
             val s = Math.sin(ang).toFloat()
@@ -97,7 +108,7 @@ class OrbView(context: Context) : View(context) {
             canvas.rotate(tilts[k] + spin * (if (k == 1) -0.12f else 0.10f), cx, cy)
             val ra = radii[k]
             val rb = ra * 0.36f
-            line.strokeWidth = 1.2f * d
+            line.strokeWidth = 1.2f * d * sc
             line.color = al(ink, 55)
             canvas.drawOval(RectF(cx - ra, cy - rb, cx + ra, cy + rb), line)
             val t = Math.toRadians(spin * (1.4 + k * 0.6) * (if (k == 1) -1 else 1) + k * 120.0)
@@ -105,9 +116,9 @@ class OrbView(context: Context) : View(context) {
             val sy = cy + (rb * Math.sin(t)).toFloat()
             fill.shader = null
             fill.color = al(accent, 60)
-            canvas.drawCircle(sx, sy, 9f * d, fill)
+            canvas.drawCircle(sx, sy, 9f * d * sc, fill)
             fill.color = accent
-            canvas.drawCircle(sx, sy, 4.2f * d, fill)
+            canvas.drawCircle(sx, sy, 4.2f * d * sc, fill)
             canvas.restore()
         }
 
@@ -151,6 +162,11 @@ class MainActivity : Activity() {
     private lateinit var settingsPage: ScrollView
     private lateinit var overlayBtn: Button
     private lateinit var langBtn: Button
+    private lateinit var accBtn: Button
+    private lateinit var pitchBar: SeekBar
+    private lateinit var rateBar: SeekBar
+    private var ttsTest: TextToSpeech? = null
+    private var ttsOk = false
     private val fields = HashMap<String, EditText>()
     private var lang = "en"
 
@@ -225,6 +241,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("ultron", MODE_PRIVATE)
+        ttsTest = TextToSpeech(this) { st -> ttsOk = (st == TextToSpeech.SUCCESS) }
         lang = prefs.getString("lang", "en") ?: "en"
 
         val root = FrameLayout(this)
@@ -333,6 +350,39 @@ class MainActivity : Activity() {
         field(c3, "models", "Models, best first (comma separated)", false, DEFAULT_MODELS)
         button(c3, "Browse NVIDIA models", false) { browseModels() }
 
+        val cv = card(sc)
+        val vh = TextView(this)
+        vh.text = "Voice"
+        vh.setTextColor(INK)
+        vh.textSize = 16f
+        cv.addView(vh)
+        label(cv, "Pitch (left = deeper)")
+        pitchBar = SeekBar(this)
+        pitchBar.max = 100
+        pitchBar.progress = ((prefs.getFloat("pitch", 0.75f) - 0.4f) * 100f).toInt().coerceIn(0, 100)
+        cv.addView(pitchBar)
+        label(cv, "Speed")
+        rateBar = SeekBar(this)
+        rateBar.max = 100
+        rateBar.progress = ((prefs.getFloat("rate", 1.0f) - 0.6f) / 0.009f).toInt().coerceIn(0, 100)
+        cv.addView(rateBar)
+        button(cv, "Choose voice", false) { chooseVoice() }
+        button(cv, "Test voice", false) { testVoice() }
+
+        val ca = card(sc)
+        val ah = TextView(this)
+        ah.text = "Full phone access"
+        ah.setTextColor(INK)
+        ah.textSize = 16f
+        ca.addView(ah)
+        accBtn = button(ca, "Accessibility", false) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        button(ca, "Restricted settings help (open app info)", false) {
+            Toast.makeText(this, "Tap the 3 dots at top right, choose Allow restricted settings, then enable Ultron under Accessibility.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+
         val c1b = card(sc)
         button(c1b, "Save", true) { save(); showSettings(false) }
 
@@ -431,29 +481,85 @@ class MainActivity : Activity() {
             orb.state = when {
                 !running -> 0
                 s.contains("Listening") -> 2
-                s.contains("Thinking") || s.contains("Looking") -> 3
+                s.contains("Thinking") || s.contains("Looking") || s.contains("Working") || s.contains("Sending") -> 3
                 s.contains("Speaking") -> 4
                 else -> 1
             }
             overlayBtn.text = "Display over other apps: " + (if (Settings.canDrawOverlays(this@MainActivity)) "ON \u2713" else "OFF (tap to allow)")
+            accBtn.text = "Full phone access: " + (if (accessOn()) "ON \u2713" else "OFF (tap to enable)")
             statusTv.postDelayed(this, 600)
         }
     }
 
+    private fun accessOn(): Boolean {
+        val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.contains("$packageName/")
+    }
+
+    private fun bubbleSignal(action: String) {
+        if (prefs.getBoolean("running", false)) {
+            try { startService(Intent(this, UltronService::class.java).setAction(action)) } catch (e: Exception) {}
+        }
+    }
+
+    private fun chooseVoice() {
+        val t = ttsTest
+        if (t == null || !ttsOk) {
+            Toast.makeText(this, "Voice engine is not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val vs = (t.voices ?: emptySet()).filter { it.locale.language == "en" }.sortedBy { it.name }
+        if (vs.isEmpty()) {
+            Toast.makeText(this, "No English voices found. Install Google Text-to-speech voices in Android settings.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val names = vs.map { (it.name + "  (" + it.locale.displayCountry + (if (it.isNetworkConnectionRequired) ", online" else "") + ")") as CharSequence }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Pick a voice")
+            .setItems(names) { _, which ->
+                prefs.edit().putString("voice", vs[which].name).apply()
+                testVoice()
+            }.show()
+    }
+
+    private fun testVoice() {
+        val t = ttsTest
+        if (t == null || !ttsOk) return
+        val vn = prefs.getString("voice", "") ?: ""
+        if (vn.isNotEmpty()) {
+            val v = t.voices?.firstOrNull { it.name == vn }
+            if (v != null) t.voice = v
+        }
+        t.setPitch(0.4f + pitchBar.progress / 100f)
+        t.setSpeechRate(0.6f + rateBar.progress * 0.009f)
+        t.speak("Hey! This is how I sound now. Pretty good, right?", TextToSpeech.QUEUE_FLUSH, null, "test")
+    }
+
     override fun onResume() {
         super.onResume()
+        prefs.edit().putBoolean("app_visible", true).apply()
+        bubbleSignal(UltronService.ACTION_HIDE_BUBBLE)
         tick.run()
     }
 
     override fun onPause() {
         statusTv.removeCallbacks(tick)
+        prefs.edit().putBoolean("app_visible", false).apply()
+        bubbleSignal(UltronService.ACTION_SHOW_BUBBLE)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        try { ttsTest?.shutdown() } catch (e: Exception) {}
+        super.onDestroy()
     }
 
     private fun save() {
         val ed = prefs.edit()
         for ((k, v) in fields) ed.putString(k, v.text.toString().trim())
         ed.putString("lang", lang)
+        ed.putFloat("pitch", 0.4f + pitchBar.progress / 100f)
+        ed.putFloat("rate", 0.6f + rateBar.progress * 0.009f)
         ed.apply()
     }
 
