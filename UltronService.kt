@@ -10,7 +10,23 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.SearchManager
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.provider.CalendarContract
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.Base64
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -276,6 +292,8 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
     private var spokeAny = false
     private var bubbleBox: FrameLayout? = null
     private var bubbleOrb: OrbView? = null
+    @Volatile private var maxTok = 450
+    private var screenReceiver: BroadcastReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -285,6 +303,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Ultron", NotificationManager.IMPORTANCE_LOW))
         tts = TextToSpeech(this, this)
+        registerScreen()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ultron:wake")
         wakeLock?.acquire()
@@ -348,7 +367,7 @@ class UltronService : Service(), TextToSpeech.OnInitListener {
 
     private fun stateOf(t: String): Int = when {
         t.contains("Listening") -> 2
-        t.contains("Thinking") || t.contains("Looking") || t.contains("Working") || t.contains("Sending") -> 3
+        t.contains("Thinking") || t.contains("Looking") || t.contains("Working") || t.contains("Sending") || t.contains("Creating") || t.contains("Writing") || t.contains("Building") -> 3
         t.contains("Speaking") -> 4
         else -> 1
     }
@@ -980,6 +999,13 @@ Tools you can put in "do" (use exactly these field names):
 {"type":"screen_task","app":"spotify","goal":"play a random song"}   (operates any app by tapping, typing and scrolling; app is optional and opened first)
 {"type":"read_screen"}   (reads what is on screen now, then you answer)
 {"type":"system","cmd":"home"}   (home, back, recents, notifications, quick_settings, lock, screenshot)
+{"type":"image","prompt":"rich English description: subject, style, lighting, mood"}   (creates an AI image and opens it)
+{"type":"document","topic":"what the document is about plus every detail the user gave","style":"notes","image":""}   (makes a PDF; style is notes, report, resume, letter, cheatsheet, invoice or general; image is an optional cover picture description; the app writes the content, you do not)
+{"type":"share","what":"file","app":"whatsapp"}   (shares the last file you created; use what text to share your last answer; app is optional)
+{"type":"copy","text":"..."}   (copies text to the clipboard; empty text copies your last answer)
+{"type":"calendar","title":"...","start":"2026-12-25 10:00","minutes":60}   (adds a calendar event; work out the date from the current date)
+{"type":"brightness","level":70}
+{"type":"briefing"}   (morning briefing; you will receive the data)
 {"type":"search","query":"..."}   (look up facts; you will then receive results)
 {"type":"weather","place":"Chennai"}   (you will then receive weather data)
 """.trimIndent()
@@ -997,6 +1023,7 @@ Tools you can put in "do" (use exactly these field names):
         sb.append("For weather use the weather tool. You cannot sing or hum, but you can tell who sang what and play any song. ")
         sb.append("Use message for WhatsApp or SMS, youtube for YouTube, and screen_task for anything that must be done INSIDE another app (play something in Spotify, search inside Instagram, change a setting). ")
         sb.append("If the user wants to message or call someone but did not say what to send, ask them (do null). ")
+        sb.append("For picture requests use image with a rich prompt; for PDFs, notes, resumes, letters or reports use document. After creating something, the user can say share it. ")
         sb.append("For a request with several steps, choose the single best tool. Never mention JSON or tools to the user.\n")
         sb.append("Context: it is ").append(now).append(". Phone battery ").append(batt).append("%. Full phone access (accessibility) is ").append(access).append(". ")
         if (home.isNotEmpty()) sb.append("The user lives in ").append(home).append(". ")
@@ -1013,7 +1040,7 @@ Tools you can put in "do" (use exactly these field names):
             var got = false
             try {
                 val body = JSONObject().put("model", model).put("stream", true)
-                    .put("max_tokens", 450).put("temperature", 0.7).put("messages", msgs)
+                    .put("max_tokens", maxTok).put("temperature", 0.7).put("messages", msgs)
                 if (model.contains("nemotron")) body.put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
                 val c = URL(proxyBase() + "/").openConnection() as HttpURLConnection
                 c.requestMethod = "POST"
@@ -1225,6 +1252,7 @@ Tools you can put in "do" (use exactly these field names):
                         "search" -> "Search results for \"" + a.optString("query") + "\":\n" + webSearch(a.optString("query"))
                         "weather" -> "Weather data:\n" + weather(a.optString("place"))
                         "read_screen" -> readScreen()
+                        "briefing" -> briefingData()
                         else -> ""
                     }
                     if (extra.isEmpty()) break
@@ -1261,8 +1289,8 @@ Tools you can put in "do" (use exactly these field names):
         val rest = if (spokenLen <= r.say.length) r.say.substring(spokenLen) else ""
         if (rest.isNotBlank()) queueSpeak(rest)
         if (ovr != null) queueSpeak(ovr)
-        if (r.say.isBlank() && ovr == null && type != "screen_task" && type != "identify_song") queueSpeak("Done.")
-        if (type == "youtube" || type == "play_music" || type == "screen_task" || type == "identify_song") listenAfter = false
+        if (r.say.isBlank() && ovr == null && type != "screen_task" && type != "identify_song" && type != "image" && type != "document") queueSpeak("Done.")
+        if (type == "youtube" || type == "play_music" || type == "screen_task" || type == "identify_song" || type == "image" || type == "document") listenAfter = false
         val launchy = setOf("open_app", "play_music", "youtube", "navigate", "google", "message", "call", "settings", "alarm", "timer")
         if (launchy.contains(type) && !Settings.canDrawOverlays(this)) queueSpeak("If nothing opens, allow display over other apps in Ultron settings.")
         prefs.edit().putString("last_a", (r.say + " " + (ovr ?: "")).trim()).apply()
@@ -1372,6 +1400,24 @@ Tools you can put in "do" (use exactly these field names):
                 afterAction = { startAgent(app, goal) }
                 return null
             }
+            "image" -> {
+                val p = a.optString("prompt").trim()
+                if (p.isEmpty()) return null
+                afterAction = { makeImage(p) }
+                return null
+            }
+            "document" -> {
+                val topic = a.optString("topic").trim()
+                if (topic.isEmpty()) return null
+                val style = a.optString("style", "general")
+                val img = a.optString("image").trim()
+                afterAction = { makeDocument(topic, style, img) }
+                return null
+            }
+            "share" -> return shareLast(a.optString("what", "file"), a.optString("app"))
+            "copy" -> { copyText(a.optString("text")); return null }
+            "calendar" -> return addCalendar(a.optString("title", "Event"), a.optString("start"), a.optInt("minutes", 60))
+            "brightness" -> return setBrightness(a.optInt("level", 50))
             "system" -> {
                 val acc = UltronAccess.inst ?: return "I need Accessibility access for that. Turn on full phone access in Ultron settings."
                 return if (acc.global(a.optString("cmd"))) null else "I could not do that."
@@ -1530,6 +1576,309 @@ Rules: pick click targets only from the numbered list. To search or type, click 
         return if (t.isEmpty()) "I could not recognize that one. Try again closer to the music." else "That sounds like $t."
     }
 
+    /* ---------- creations: images, PDFs, sharing, calendar ---------- */
+    private fun fetchImage(prompt: String): ByteArray {
+        val pass = prefs.getString("pass", "")!!.trim()
+        if (proxyBase().isEmpty() || pass.isEmpty()) throw Exception("Add proxy link and passcode in Settings")
+        val c = URL(proxyBase() + "/image").openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 15000
+        c.readTimeout = 90000
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("X-Ultron-Pass", pass)
+        c.outputStream.use { it.write(JSONObject().put("prompt", prompt).toString().toByteArray()) }
+        val code = c.responseCode
+        val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code !in 200..299) throw Exception(errMsg(txt, code))
+        val b64 = JSONObject(txt).optString("image", "")
+        if (b64.isEmpty()) throw Exception("The image service sent nothing")
+        return Base64.decode(b64, Base64.DEFAULT)
+    }
+
+    private fun saveFile(name: String, mime: String, data: ByteArray, folder: String): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val cv = ContentValues()
+        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+        cv.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+        val coll = if (mime.startsWith("image")) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val uri = contentResolver.insert(coll, cv) ?: return null
+        val os = contentResolver.openOutputStream(uri) ?: return null
+        os.use { it.write(data) }
+        return uri
+    }
+
+    private fun rememberFile(uri: Uri, mime: String, name: String) {
+        prefs.edit().putString("last_uri", uri.toString()).putString("last_mime", mime).putString("last_name", name).apply()
+    }
+
+    private fun openFile(uri: Uri, mime: String) {
+        launch(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    }
+
+    private fun makeImage(prompt: String) {
+        update("Creating image...")
+        stopWake()
+        val my = gen
+        io.execute {
+            try {
+                val bytes = fetchImage(prompt)
+                val name = "ultron_" + System.currentTimeMillis() + ".jpg"
+                val uri = saveFile(name, "image/jpeg", bytes, "Pictures/Ultron")
+                main.post {
+                    if (my != gen) return@post
+                    if (uri == null) reply("I made the image but could not save it.", false)
+                    else {
+                        rememberFile(uri, "image/jpeg", name)
+                        openFile(uri, "image/jpeg")
+                        reply("Here you go! It is saved in your Pictures. Say share it if you want to send it.", true)
+                    }
+                }
+            } catch (e: Exception) {
+                val m = e.message ?: "unknown error"
+                main.post { reply("I could not make that image. $m", false) }
+            }
+        }
+    }
+
+    private fun writeDoc(topic: String, style: String): String {
+        val st = when (style.lowercase()) {
+            "notes" -> "Exam-ready study notes: clear headings, key terms as short bullets, definitions, formulas or examples where useful, and a Quick revision bullet list at the end."
+            "report" -> "A professional report with an introduction, clear sections and a conclusion."
+            "resume" -> "A clean one-page resume with sections Summary, Education, Skills, Projects and Experience. Use only facts given in the request and clear placeholders in square brackets for anything missing."
+            "letter" -> "A formal letter with date, subject and closing. Use square-bracket placeholders for missing details."
+            "cheatsheet" -> "A compact cheat sheet with short bullets, formulas and key points."
+            "invoice" -> "A simple invoice layout with lines for item, quantity and price, plus a total. Use placeholders for missing details."
+            else -> "A well-structured, helpful document."
+        }
+        val msgs = JSONArray()
+        msgs.put(JSONObject().put("role", "system").put("content",
+            "You are a professional writer. Write the requested document in clean markdown using only: one # title, ## section headings, ### sub headings, - bullet lists, 1. numbered lists, short paragraphs and --- separators. No code fences, no tables, no emojis. Be accurate, complete and concise (about one to two pages unless asked for more). Write in the language the user asked in. Style: $st"))
+        msgs.put(JSONObject().put("role", "user").put("content", topic))
+        return chat(msgs)
+    }
+
+    private fun buildPdf(md: String, cover: Bitmap?): ByteArray {
+        val doc = PdfDocument()
+        val pw = 595
+        val ph = 842
+        val mx = 48f
+        val top = 54f
+        val bottom = ph - 60f
+        val width = (pw - 2 * mx).toInt()
+        var pageNo = 1
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+        var canvas = page.canvas
+        var y = top
+        val ink = Color.parseColor("#1B2333")
+        val accent = Color.parseColor("#E5322D")
+        val foot = Paint(Paint.ANTI_ALIAS_FLAG)
+        foot.color = Color.parseColor("#9AA1AC")
+        foot.textSize = 9f
+        foot.textAlign = Paint.Align.CENTER
+        val bar = Paint(Paint.ANTI_ALIAS_FLAG)
+        bar.color = accent
+        val rule = Paint(Paint.ANTI_ALIAS_FLAG)
+        rule.color = Color.parseColor("#D5DAE1")
+        rule.strokeWidth = 1f
+
+        fun footer() { canvas.drawText("Made with Ultron   |   page $pageNo", pw / 2f, ph - 28f, foot) }
+        fun newPage() {
+            footer()
+            doc.finishPage(page)
+            pageNo++
+            page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+            canvas = page.canvas
+            y = top
+        }
+        fun block(text: String, size: Float, bold: Boolean, color: Int, indent: Float, after: Float) {
+            if (text.isEmpty()) return
+            val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+            tp.textSize = size
+            tp.color = color
+            tp.typeface = if (bold) Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) else Typeface.SANS_SERIF
+            val lay = StaticLayout.Builder.obtain(text, 0, text.length, tp, (width - indent).toInt()).setLineSpacing(2f, 1.05f).build()
+            if (y + lay.height > bottom && y > top + 1f) newPage()
+            canvas.save()
+            canvas.translate(mx + indent, y)
+            lay.draw(canvas)
+            canvas.restore()
+            y += lay.height + after
+        }
+        fun clean(t: String): String =
+            t.replace(Regex("\\*\\*|__|`"), "").replace(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), "\$1").trim()
+
+        if (cover != null) {
+            val tw = width.toFloat()
+            var th = cover.height * (tw / cover.width)
+            var dw = tw
+            if (th > 240f) { dw = tw * (240f / th); th = 240f }
+            canvas.drawBitmap(cover, null, RectF(mx, y, mx + dw, y + th), null)
+            y += th + 16f
+        }
+
+        var para = StringBuilder()
+        fun flushPara() {
+            if (para.isNotEmpty()) {
+                block(clean(para.toString()), 11f, false, ink, 0f, 8f)
+                para = StringBuilder()
+            }
+        }
+        for (raw in md.replace("\r", "").split("\n")) {
+            val t = raw.trim()
+            when {
+                t.isEmpty() -> flushPara()
+                t.startsWith("# ") -> {
+                    flushPara()
+                    block(clean(t.substring(2)), 22f, true, ink, 0f, 4f)
+                    canvas.drawRect(mx, y, mx + 60f, y + 3f, bar)
+                    y += 16f
+                }
+                t.startsWith("## ") -> { flushPara(); y += 6f; block(clean(t.substring(3)), 15f, true, accent, 0f, 4f) }
+                t.startsWith("### ") -> { flushPara(); block(clean(t.substring(4)), 12.5f, true, ink, 0f, 3f) }
+                t.startsWith("- ") || t.startsWith("* ") -> { flushPara(); block("\u2022  " + clean(t.substring(2)), 11f, false, ink, 8f, 3f) }
+                Regex("^\\d+[.)] ").containsMatchIn(t) -> { flushPara(); block(clean(t), 11f, false, ink, 8f, 3f) }
+                t.startsWith("---") -> {
+                    flushPara()
+                    if (y > bottom) newPage()
+                    canvas.drawLine(mx, y, mx + width, y, rule)
+                    y += 12f
+                }
+                else -> { if (para.isNotEmpty()) para.append(' '); para.append(t) }
+            }
+        }
+        flushPara()
+        footer()
+        doc.finishPage(page)
+        val out = ByteArrayOutputStream()
+        doc.writeTo(out)
+        doc.close()
+        return out.toByteArray()
+    }
+
+    private fun makeDocument(topic: String, style: String, imgPrompt: String) {
+        update("Writing document...")
+        stopWake()
+        val my = gen
+        io.execute {
+            try {
+                maxTok = 2400
+                val md = try { writeDoc(topic, style) } finally { maxTok = 450 }
+                var bmp: Bitmap? = null
+                if (imgPrompt.isNotBlank()) {
+                    update("Creating cover image...")
+                    try {
+                        val b = fetchImage(imgPrompt)
+                        bmp = BitmapFactory.decodeByteArray(b, 0, b.size)
+                    } catch (e: Exception) {}
+                }
+                update("Building PDF...")
+                val pdf = buildPdf(md, bmp)
+                var title = "document"
+                for (ln in md.split("\n")) if (ln.trim().startsWith("# ")) { title = ln.trim().substring(2); break }
+                val slug = title.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(40).ifEmpty { "document" }
+                val name = "ultron-" + slug + "-" + (System.currentTimeMillis() % 100000) + ".pdf"
+                val uri = saveFile(name, "application/pdf", pdf, "Download/Ultron")
+                main.post {
+                    if (my != gen) return@post
+                    if (uri == null) reply("I wrote the document but could not save it.", false)
+                    else {
+                        rememberFile(uri, "application/pdf", name)
+                        openFile(uri, "application/pdf")
+                        reply("Your PDF is ready. It is saved in Downloads, in the Ultron folder. Say share it if you want to send it.", true)
+                    }
+                }
+            } catch (e: Exception) {
+                val m = e.message ?: "unknown error"
+                main.post { reply("I could not make that document. $m", false) }
+            }
+        }
+    }
+
+    private fun shareLast(what: String, app: String): String? {
+        val i: Intent
+        if (what == "text") {
+            val txt = prefs.getString("last_a", "") ?: ""
+            if (txt.isBlank()) return "I have nothing to share yet."
+            i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, txt)
+        } else {
+            val u = prefs.getString("last_uri", "") ?: ""
+            if (u.isEmpty()) return "I have not made anything to share yet."
+            val mime = prefs.getString("last_mime", "*/*") ?: "*/*"
+            i = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, Uri.parse(u)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        var direct = false
+        if (app.isNotBlank()) {
+            val pkg = findApp(app)?.second?.component?.packageName
+            if (pkg != null) { i.setPackage(pkg); direct = true }
+        }
+        val out = if (direct) i else Intent.createChooser(i, "Share")
+        return if (launch(out)) null else "I could not open sharing."
+    }
+
+    private fun copyText(text: String) {
+        val t = if (text.isBlank()) (prefs.getString("last_a", "") ?: "") else text
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Ultron", t))
+    }
+
+    private fun addCalendar(title: String, start: String, minutes: Int): String? {
+        val d = try { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(start) } catch (e: Exception) { null } ?: return "I did not get the date and time."
+        val begin = d.time
+        val end = begin + maxOf(minutes, 15) * 60000L
+        val i = Intent(Intent.ACTION_INSERT).setData(CalendarContract.Events.CONTENT_URI)
+            .putExtra(CalendarContract.Events.TITLE, title)
+            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
+        if (!launch(i)) return "I could not open the calendar."
+        val acc = UltronAccess.inst
+        if (acc != null) agentIo.execute {
+            try { Thread.sleep(2200) } catch (e: Exception) {}
+            acc.waitClick("Save", true, 8000)
+        }
+        return null
+    }
+
+    private fun setBrightness(level: Int): String? {
+        if (!Settings.System.canWrite(this)) return "Allow brightness control first. It is in Ultron settings, under phone control."
+        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, level.coerceIn(0, 100) * 255 / 100)
+        return null
+    }
+
+    private fun briefingData(): String {
+        val now = SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.getDefault()).format(Date())
+        val home = prefs.getString("home", "")!!.trim()
+        var w = "no home city is set"
+        if (home.isNotEmpty()) w = try { weather(home) } catch (e: Exception) { "weather unavailable" }
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val batt = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val arr = notes()
+        val nt = StringBuilder()
+        for (k in maxOf(0, arr.length() - 10) until arr.length()) nt.append(arr.getString(k)).append("; ")
+        return "Briefing data: now $now. Weather: $w. Phone battery $batt%. Saved notes: $nt"
+    }
+
+    private fun registerScreen() {
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                if (!running) return
+                val allowed = prefs.getBoolean("wake_off", true)
+                if (allowed) return
+                when (i?.action) {
+                    Intent.ACTION_SCREEN_OFF -> if (speechService != null) { stopWake(); update("Paused while the screen is off") }
+                    Intent.ACTION_SCREEN_ON -> if (speechService == null && !capturing) startWake()
+                }
+            }
+        }
+        val f = IntentFilter()
+        f.addAction(Intent.ACTION_SCREEN_OFF)
+        f.addAction(Intent.ACTION_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(r, f)
+        screenReceiver = r
+    }
+
     /* ---------- speech out ---------- */
     private fun applyVoice(t: TextToSpeech, text: String) {
         val isTamil = text.any { it in '\u0B80'..'\u0BFF' }
@@ -1680,6 +2029,7 @@ Rules: pick click targets only from the numbered list. To search or type, click 
         gen++
         agentGen++
         hideBubble()
+        try { screenReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) {}
         stopWake()
         tts?.shutdown()
         io.shutdownNow()

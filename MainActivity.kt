@@ -163,6 +163,8 @@ class MainActivity : Activity() {
     private lateinit var overlayBtn: Button
     private lateinit var langBtn: Button
     private lateinit var accBtn: Button
+    private lateinit var creationBtn: Button
+    private lateinit var screenBtn: Button
     private lateinit var pitchBar: SeekBar
     private lateinit var rateBar: SeekBar
     private var ttsTest: TextToSpeech? = null
@@ -310,6 +312,8 @@ class MainActivity : Activity() {
         val clp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         clp.bottomMargin = dp(8)
         mainPage.addView(convoCard, clp)
+        creationBtn = button(mainPage, "Open last creation", false) { openLast() }
+        creationBtn.visibility = View.GONE
 
         go = button(mainPage, "Start Ultron", true) { toggle() }
         root.addView(mainPage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -349,6 +353,10 @@ class MainActivity : Activity() {
         c3.addView(bh)
         field(c3, "models", "Models, best first (comma separated)", false, DEFAULT_MODELS)
         button(c3, "Browse NVIDIA models", false) { browseModels() }
+        button(c3, "Preset: Fast (quicker answers)", false) {
+            fields["models"]?.setText("nvidia/nemotron-3.5-lightning-30b-a3b, meta/llama-3.3-70b-instruct")
+        }
+        button(c3, "Preset: Smart (better answers)", false) { fields["models"]?.setText(DEFAULT_MODELS) }
 
         val cv = card(sc)
         val vh = TextView(this)
@@ -400,6 +408,13 @@ class MainActivity : Activity() {
         }
         button(c2, "App permissions (contacts, phone, pop-ups)", false) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+
+        button(c2, "Allow brightness control", false) {
+            startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+        }
+        screenBtn = button(c2, "", false) {
+            prefs.edit().putBoolean("wake_off", !prefs.getBoolean("wake_off", true)).apply()
         }
 
         settingsPage.visibility = View.GONE
@@ -481,13 +496,28 @@ class MainActivity : Activity() {
             orb.state = when {
                 !running -> 0
                 s.contains("Listening") -> 2
-                s.contains("Thinking") || s.contains("Looking") || s.contains("Working") || s.contains("Sending") -> 3
+                s.contains("Thinking") || s.contains("Looking") || s.contains("Working") || s.contains("Sending") || s.contains("Creating") || s.contains("Writing") || s.contains("Building") -> 3
                 s.contains("Speaking") -> 4
                 else -> 1
             }
             overlayBtn.text = "Display over other apps: " + (if (Settings.canDrawOverlays(this@MainActivity)) "ON \u2713" else "OFF (tap to allow)")
+            val lu = prefs.getString("last_uri", "") ?: ""
+            creationBtn.visibility = if (lu.isEmpty()) View.GONE else View.VISIBLE
+            creationBtn.text = "Open last creation: " + (prefs.getString("last_name", "") ?: "")
+            screenBtn.text = "Listen when screen is off: " + (if (prefs.getBoolean("wake_off", true)) "ON" else "OFF (saves battery)")
             accBtn.text = "Full phone access: " + (if (accessOn()) "ON \u2713" else "OFF (tap to enable)")
             statusTv.postDelayed(this, 600)
+        }
+    }
+
+    private fun openLast() {
+        val u = prefs.getString("last_uri", "") ?: ""
+        if (u.isEmpty()) return
+        val mime = prefs.getString("last_mime", "*/*") ?: "*/*"
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(u), mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app can open this file", Toast.LENGTH_SHORT).show()
         }
     }
 
